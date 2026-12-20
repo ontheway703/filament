@@ -62,6 +62,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -2356,7 +2357,7 @@ AnimationInterpolationType convertInterpolationType(cgltf_interpolation_type typ
  * 转换 cgltf 动画路径类型到 AnimationPathType
  * Converts cgltf animation path type to AnimationPathType
  */
-AnimationPathType convertPathType(cgltf_animation_path_type type) {
+std::optional<AnimationPathType> convertPathType(cgltf_animation_path_type type) {
     switch (type) {
         case cgltf_animation_path_type_translation:
             return AnimationPathType::TRANSLATION;
@@ -2367,8 +2368,7 @@ AnimationPathType convertPathType(cgltf_animation_path_type type) {
         case cgltf_animation_path_type_weights:
             return AnimationPathType::WEIGHTS;
         default:
-            slog.w << "Unknown animation path type, defaulting to TRANSLATION" << io::endl;
-            return AnimationPathType::TRANSLATION;
+            return std::nullopt;
     }
 }
 
@@ -2444,8 +2444,9 @@ bool extractSampler(const cgltf_animation_sampler* srcSampler,
 
     // 1. 提取时间数据（input accessor）
     const cgltf_accessor* inputAccessor = srcSampler->input;
-    if (!inputAccessor || inputAccessor->count == 0) {
-        slog.e << "Animation sampler has no input (times) data" << io::endl;
+    if (!inputAccessor || !inputAccessor->count || inputAccessor->type != cgltf_type_scalar ||
+            inputAccessor->component_type != cgltf_component_type_r_32f) {
+        slog.e << "Animation sampler requires scalar float times" << io::endl;
         return false;
     }
 
@@ -2547,65 +2548,41 @@ static bool extractAnimationChannels(const cgltf_animation* srcAnim,
         return false;
     }
 
-    // 预分配空间
-    dstAnimation->channels.reserve(srcAnim->channels_count);
-    dstAnimation->samplers.reserve(srcAnim->samplers_count);
-
-    // 提取所有采样器（先提取，因为 channel 会引用采样器索引）
-    for (cgltf_size i = 0; i < srcAnim->samplers_count; ++i) {
-        const cgltf_animation_sampler* srcSampler = &srcAnim->samplers[i];
-
-        AnimationSampler dstSampler;
-
-        // 采样器提取需要路径类型，但我们还没有通道信息
-        // 这里先创建一个临时的采样器，稍后在处理通道时填充
-        dstAnimation->samplers.push_back(std::move(dstSampler));
-    }
-
-    // 提取所有通道
+    // Diagnostics refer to source indices. Never compact the channel list on a failed read.
+    if (!srcAnim->channels_count) return false;
+    dstAnimation->channels.resize(srcAnim->channels_count);
+    dstAnimation->samplers.resize(srcAnim->samplers_count);
     for (cgltf_size i = 0; i < srcAnim->channels_count; ++i) {
-        const cgltf_animation_channel* srcChannel = &srcAnim->channels[i];
-
-        AnimationChannel dstChannel;
-
-        // 获取目标节点索引
-        if (!srcChannel->target_node) {
-            slog.w << "Animation channel " << i << " has no target node, skipping" << io::endl;
-            continue;
+        auto const& channel = srcAnim->channels[i];
+        auto& dst = dstAnimation->channels[i];
+        dst.targetNodeIndex = getNodeIndex(srcData, channel.target_node);
+        if (dst.targetNodeIndex < 0 || size_t(dst.targetNodeIndex) >= srcData->nodes_count) {
+            slog.e << "Animation channel " << i << " has no valid target node" << io::endl;
+            return false;
         }
-        dstChannel.targetNodeIndex = getNodeIndex(srcData, srcChannel->target_node);
-        if (dstChannel.targetNodeIndex < 0) {
-            slog.w << "Animation channel " << i << " target node not found" << io::endl;
-            continue;
+        auto const path = convertPathType(channel.target_path);
+        if (!path) {
+            slog.e << "Unsupported path for animation channel " << i << io::endl;
+            return false;
         }
-
-        // 转换路径类型
-        dstChannel.path = convertPathType(srcChannel->target_path);
-
-        // 获取采样器索引
-        if (!srcChannel->sampler) {
-            slog.w << "Animation channel " << i << " has no sampler, skipping" << io::endl;
-            continue;
+        dst.path = *path;
+        if (!channel.sampler) {
+            slog.e << "Animation channel " << i << " has no sampler" << io::endl;
+            return false;
         }
-        dstChannel.samplerIndex = static_cast<int>(srcChannel->sampler - srcAnim->samplers);
-        if (dstChannel.samplerIndex < 0 ||
-            dstChannel.samplerIndex >= static_cast<int>(dstAnimation->samplers.size())) {
+        auto const index = channel.sampler - srcAnim->samplers;
+        if (index < 0 || size_t(index) >= srcAnim->samplers_count ||
+                index > std::numeric_limits<int>::max()) {
             slog.e << "Animation channel " << i << " sampler index out of range" << io::endl;
-            continue;
+            return false;
         }
-
-        // 现在提取对应的采样器数据（使用通道的路径类型）
-        if (!extractSampler(srcChannel->sampler,
-                           &dstAnimation->samplers[dstChannel.samplerIndex],
-                           dstChannel.path)) {
+        dst.samplerIndex = int(index);
+        if (!extractSampler(channel.sampler, &dstAnimation->samplers[index], dst.path)) {
             slog.e << "Failed to extract sampler for channel " << i << io::endl;
-            continue;
+            return false;
         }
-
-        dstAnimation->channels.push_back(std::move(dstChannel));
     }
-
-    return !dstAnimation->channels.empty();
+    return true;
 }
 
 /**
@@ -2624,8 +2601,8 @@ static bool extractSkinData(const cgltf_skin* srcSkin,
     for (cgltf_size i = 0; i < srcSkin->joints_count; ++i) {
         int jointIndex = getNodeIndex(srcData, srcSkin->joints[i]);
         if (jointIndex < 0) {
-            slog.w << "Skin joint " << i << " not found in node list" << io::endl;
-            continue;
+            slog.e << "Skin joint " << i << " not found in node list" << io::endl;
+            return false;
         }
         dstAsset->joints.push_back(jointIndex);
     }
@@ -2639,6 +2616,9 @@ static bool extractSkinData(const cgltf_skin* srcSkin,
             return false;
         }
 
+        if (accessor->count > std::numeric_limits<size_t>::max() / 16) {
+            return false;
+        }
         dstAsset->inverseBindMatrices.resize(accessor->count);
 
         // cgltf_accessor_unpack_floats 解包浮点数
@@ -2675,7 +2655,6 @@ static bool extractSkinData(const cgltf_skin* srcSkin,
  * Loads animation asset (animation data only, no mesh geometry)
  */
 std::unique_ptr<AnimationAsset> AssetLoader::loadAnimationAsset(const uint8_t* bytes, uint32_t nbytes) {
-    // 1. 解析 GLB 文件
     cgltf_options options = {};
     cgltf_data* srcData = nullptr;
 
@@ -2685,94 +2664,50 @@ std::unique_ptr<AnimationAsset> AssetLoader::loadAnimationAsset(const uint8_t* b
         return nullptr;
     }
 
-    // 2. 加载 buffer 数据
+    std::unique_ptr<cgltf_data, decltype(&cgltf_free)> source(srcData, &cgltf_free);
     result = cgltf_load_buffers(&options, srcData, nullptr);
     if (result != cgltf_result_success) {
         slog.e << "Failed to load glTF buffers: " << result << io::endl;
-        cgltf_free(srcData);
         return nullptr;
     }
 
-    // 3. 验证 glTF 数据
     result = cgltf_validate(srcData);
     if (result != cgltf_result_success) {
-        slog.w << "glTF validation failed: " << result << " (continuing anyway)" << io::endl;
+        slog.e << "glTF validation failed: " << result << io::endl;
+        return nullptr;
     }
 
-    // 4. 创建 AnimationAsset
-    AnimationAsset* asset = new AnimationAsset();
+    auto asset = std::make_unique<AnimationAsset>();
+    extractNodes(srcData, asset.get());
 
-    // 5. 提取节点树
-    if (srcData->nodes_count > 0) {
-        extractNodes(srcData, asset);
-    } else {
-        slog.w << "No nodes found in glTF file" << io::endl;
-    }
-
-    // 6. 提取所有动画数据
-    if (srcData->animations_count > 0) {
-        asset->animations.reserve(srcData->animations_count);
-
-        for (cgltf_size i = 0; i < srcData->animations_count; ++i) {
-            const cgltf_animation* srcAnim = &srcData->animations[i];
-
-            AnimationAsset::Animation animation;
-
-            // 设置动画名称
-            if (srcAnim->name) {
-                animation.name = srcAnim->name;
-            } else {
-                animation.name = "Animation" + std::to_string(i);
-            }
-
-            // 提取通道和采样器
-            if (!extractAnimationChannels(srcAnim, srcData, &animation)) {
-                slog.w << "Failed to extract animation " << i << " ('" << animation.name
-                       << "'), skipping" << io::endl;
-                continue;
-            }
-
-            asset->animations.push_back(std::move(animation));
-        }
-
-        if (asset->animations.empty()) {
-            slog.e << "Failed to extract any animations from glTF file" << io::endl;
-            cgltf_free(srcData);
-            delete asset;
+    asset->animations.reserve(srcData->animations_count);
+    for (cgltf_size i = 0; i < srcData->animations_count; ++i) {
+        auto const& clip = srcData->animations[i];
+        auto& animation = asset->animations.emplace_back();
+        animation.name = clip.name ? clip.name : "Animation" + std::to_string(i);
+        if (!extractAnimationChannels(&clip, srcData, &animation)) {
+            slog.e << "Failed to extract animation " << i << " ('" << animation.name
+                   << "')" << io::endl;
             return nullptr;
         }
-
-        slog.i << "Loaded " << asset->animations.size() << " animation(s) from glTF file" << io::endl;
-    } else {
-        slog.w << "No animations found in glTF file" << io::endl;
     }
 
-    // 7. 提取蒙皮数据（如果有）
     if (srcData->skins_count > 0) {
-        // 只提取第一个 skin
-        const cgltf_skin* srcSkin = &srcData->skins[0];
-        if (!extractSkinData(srcSkin, srcData, asset)) {
-            slog.w << "Failed to extract skin data (continuing anyway)" << io::endl;
+        if (!extractSkinData(&srcData->skins[0], srcData, asset.get())) {
+            slog.e << "Failed to extract skin data" << io::endl;
+            return nullptr;
         }
-
         if (srcData->skins_count > 1) {
             slog.w << "glTF file contains " << srcData->skins_count
                    << " skins, but only the first one will be loaded" << io::endl;
         }
     }
 
-    // 8. 验证 AnimationAsset
+    source.reset();
     if (!asset->validate()) {
         slog.e << "AnimationAsset validation failed" << io::endl;
-        cgltf_free(srcData);
-        delete asset;
         return nullptr;
     }
-
-    // 9. 释放 cgltf_data（我们已经复制了所有需要的数据）
-    cgltf_free(srcData);
-
-    // 10. 构建节点名称映射以加速查找
     asset->buildBoneNameMap();
 
     // Log summary information
@@ -2789,7 +2724,7 @@ std::unique_ptr<AnimationAsset> AssetLoader::loadAnimationAsset(const uint8_t* b
                << "duration=" << anim.getDuration() << "s" << io::endl;
     }
 
-    return std::unique_ptr<AnimationAsset>(asset);
+    return asset;
 }
 
 } // namespace filament::gltfio

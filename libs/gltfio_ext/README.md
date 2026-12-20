@@ -364,7 +364,9 @@ std::unique_ptr<AnimationAsset> loadAnimationAsset(
 );
 ```
 
-Loads animation data from GLB file without creating mesh geometry.
+Loads animation data without creating mesh geometry. If glTF validation or extraction of any
+clip or channel fails, the entire source is rejected. Clip and channel indices in a loaded asset
+match the original arrays. Binding diagnostics refer to those source indices.
 
 **Parameters**:
 - `bytes`: GLB file data

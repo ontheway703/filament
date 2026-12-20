@@ -52,7 +52,7 @@ cd out/cmake-debug/libs/gltfio_ext
 |---------|------|-------|--------|---------|---------|
 | test_animation_asset.cpp | 单元测试 | 22 | gltfio_ext_core | 否 | AnimationAsset 数据验证 |
 | test_gltfio_ext.cpp | 集成测试 | 10 | gltfio_ext + uberarchive_ext | 是 | 基础加载流程与上游损坏输入回归测试 |
-| test_asset_loader.cpp | 集成测试 | 12 | gltfio_ext + uberarchive_ext | 是 | loadAnimationAsset() API |
+| test_asset_loader.cpp | 集成测试 | 13 | gltfio_ext + uberarchive_ext | 是 | loadAnimationAsset() API |
 | test_animation_binding.cpp | 集成测试 | 9 | gltfio_ext + uberarchive_ext | 是 | 骨骼名称映射（含实例化）|
 | test_instance_lifecycle.cpp | 集成测试 | 9 | gltfio_ext + uberarchive_ext | 是 | 多实例隔离、Scene 迁移、扩容、冻结与销毁 |
 | test_bone_matrices.cpp | 集成测试 | 5 | gltfio_ext + uberarchive_ext | 是 | 骨骼矩阵更新 |
@@ -134,11 +134,12 @@ joint，并由内嵌动画驱动该 joint；327 / 512 的 GPU smoke 因此会实
 
 **功能**：测试 `AssetLoader::loadAnimationAsset()` 方法，验证从 GLB 文件加载纯动画数据。
 
-**12个测试用例**：
+**13个测试用例**：
 
-#### 错误处理（2个）
+#### 错误处理（3个）
 - `LoadEmptyData` - 空数据处理
 - `LoadInvalidGLB` - 无效 GLB 格式处理
+- `AnimationSourceIsAllOrNothing` - 任一片段或通道提取失败时拒绝整份输入，合法重试保留原始下标
 
 #### 数据提取（5个）
 - `LoadValidAnimatedGLB` - 成功加载有效动画文件
