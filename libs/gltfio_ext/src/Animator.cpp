@@ -1658,6 +1658,11 @@ size_t AnimatorImpl::loadAnimationsFromSource(const std::string& sourceId, Anima
 
             convertedAnim.channels.push_back(dstChannel);
         }
+        // A high asset-wide name match does not imply that this particular
+        // clip drives anything. Never publish a no-op as a playable animation.
+        if (convertedAnim.channels.empty()) {
+            continue;
+        }
 
         // ========================================
         // 7. 创建缓存条目并插入（使用移动语义）

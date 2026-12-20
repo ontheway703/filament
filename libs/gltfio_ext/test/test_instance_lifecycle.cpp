@@ -229,6 +229,25 @@ TEST_F(InstanceLifecycleTest, StepBoundariesAndSingleKeyChannels) {
     animator->unloadAnimationsFromSource("timing");
 }
 
+TEST_F(InstanceLifecycleTest, UnboundChannelsDoNotPublishPlayableClips) {
+    auto bytes = readBinaryFile("panel-authored.glb");
+    ASSERT_FALSE(bytes.empty());
+    FilamentInstance* instance = nullptr;
+    auto* asset = createAsset(bytes, &instance, 1);
+    ASSERT_NE(asset, nullptr);
+    ASSERT_TRUE(mResourceLoader->loadResources(asset));
+    auto* animator = instance->getAnimator();
+    ASSERT_NE(animator, nullptr);
+    auto motion = mLoader->loadAnimationAsset(bytes.data(), uint32_t(bytes.size()));
+    ASSERT_TRUE(motion);
+    ASSERT_EQ(motion->nodes.size(), 2u);
+    // The reference still matches. All three clips target only the unnamed node.
+    motion->nodes[0].name.clear();
+    EXPECT_EQ(animator->loadAnimationsFromSource("unbound", motion.get()), 0u);
+    EXPECT_EQ(animator->getAnimationCacheStats().cachedCount, 0u);
+    EXPECT_FALSE(animator->applyAnimation("unbound", "Move", 0.5f));
+}
+
 TEST_F(InstanceLifecycleTest, SharedTargetsIndependentAnimators) {
     auto bytes = readBinaryFile("AnimatedMorphCube.glb");
     ASSERT_FALSE(bytes.empty());
