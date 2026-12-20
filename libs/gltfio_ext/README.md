@@ -842,70 +842,15 @@ animator3->updateBoneMatrices();
 
 ## Testing
 
-Run the comprehensive test suite to verify your setup:
+Build the [test targets](test/README.md) and run this command from the repository root.
 
 ```bash
-cd out/cmake-debug/libs/gltfio_ext
-
-# Run all tests (recommended)
-./run_tests.sh
-
-# Or run individually
-./test_animation_asset          # AnimationAsset data structures (21 tests)
-./test_gltfio_ext               # Basic glTF asset loading (3 tests)
-./test_asset_loader             # loadAnimationAsset() API (12 tests)
-./test_animation_binding        # Bone mapping & multi-instance (9 tests)
-./test_bone_matrices            # Bone matrix updates (5 tests, skipped on NOOP backend)
-./test_animator_lifecycle       # Resource lifecycle and memory safety (9 tests)
-./test_animator_playback        # Source management and playback (11 tests)
-./test_animator_cache           # Cache integration (3 tests)
-./test_animator_crossfade       # Animation blending (7 tests)
-./test_animation_cache          # LRU cache system (34 tests)
+./libs/gltfio_ext/run_tests.sh
 ```
 
-### Test Statistics
-
-**Total**: 117 test cases across 10 test files (112 passing + 5 skipped)
-
-| Test File | Tests | Status | Coverage |
-|-----------|-------|--------|----------|
-| `test_animation_asset` | 21 | ✅ Pass | AnimationAsset validation, multi-animation support |
-| `test_gltfio_ext` | 3 | ✅ Pass | FilamentAsset loading, materials, transforms |
-| `test_asset_loader` | 12 | ✅ Pass | Animation-only GLB loading, skin data extraction |
-| `test_animation_binding` | 9 | ✅ Pass | **Bone name mapping, createForInstance() multi-instance** |
-| `test_bone_matrices` | 5 | ⏭️ Skip | updateBoneMatrices() (NOOP backend limitation) |
-| `test_animator_lifecycle` | 9 | ✅ Pass | Safe destruction, load/unload cycles |
-| `test_animator_playback` | 13 | ✅ Pass | Source loading, playback, **gltfio compatibility** |
-| `test_animator_cache` | 3 | ✅ Pass | Cache integration with Animator |
-| `test_animator_crossfade` | 7 | ✅ Pass | Cross-fade, alpha blending, multi-animator sync |
-| `test_animation_cache` | 34 | ✅ Pass | **LRU eviction, hit rate, cache statistics** |
-
-### Test Architecture
-
-Tests are organized by functional layers:
-
-**Core Layer** (AnimationAsset, AssetLoader):
-- Data validation, multi-animation support, error handling
-- Animation-only GLB loading (export_meshes=False in Blender)
-- Skin data extraction (joints, inverseBindMatrices)
-
-**Integration Layer** (AnimationBinding):
-- Bone name mapping with 90% match rate threshold
-- **Multi-instance support**: `createForAsset()` and `createForInstance()`
-- Entity mapping validation, unmatched bone diagnostics
-
-**Playback Layer** (Animator, AnimationCache):
-- External animation loading and source management
-- Name-based animation playback
-- LRU cache eviction, hit rate optimization
-- Cross-fade and alpha blending
-
-**Benefits**:
-- ✅ **Comprehensive coverage**: 115 tests covering all gltfio_ext features
-- ✅ **Real-world validation**: Uses ecorche model (327 bones, 3 animations, 100% match rate)
-- ✅ **Multi-instance testing**: Verifies independent animation bindings
-- ✅ **Cache performance**: Validates LRU eviction and hit rate tracking
-- ✅ **Memory safety**: Lifecycle tests ensure proper resource cleanup
+The runner changes into the build directory to locate the fixtures. See the
+[test inventory](test/README.md#测试概览) for per-executable counts and coverage.
+Bone matrix tests run on NOOP. Check visible deformation and lighting on a GPU.
 
 ---
 
