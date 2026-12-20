@@ -20,7 +20,7 @@ GEOMETRY = [
 def pad(data, value):
     return data + value * (-len(data)%4)
 
-def build(weights):
+def build(weights, boundaries=False):
     views, accessors, primitives, clips = [], [], [], []
     raw=bytearray()
     def store(kind, values, indices=False, target=None):
@@ -60,6 +60,15 @@ def build(weights):
     clip("Move",("translation","VEC3",TRANSLATION),("scale","VEC3",SCALE))
     clip("Spin",("rotation","VEC4",ROTATION))
     clip("Shape",("weights","SCALAR",[v for pair in SHAPE for v in pair]))
+    if boundaries:
+        # Hold the first translation until t=1, then jump at the exact key.
+        clips[0]["samplers"][0]["interpolation"] = "STEP"
+        # A single scale key must remain active for the whole translation clip.
+        clips[0]["samplers"][1] = {
+            "input": store("SCALAR", [0.0]),
+            "output": store("VEC3", [(1.5, 1.5, 1.5)]),
+            "interpolation": "LINEAR",
+        }
     mesh={"name":"TwoSurfaces","primitives":primitives}
     if weights is not None: mesh["weights"]=weights
     doc={"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],
@@ -73,3 +82,4 @@ def build(weights):
 if __name__ == "__main__":
     for label, weights in MESH_DEFAULTS.items():
         (Path(sys.argv[1]) / f"panel-{label}.glb").write_bytes(build(weights))
+    (Path(sys.argv[1]) / "panel-boundaries.glb").write_bytes(build(None, boundaries=True))

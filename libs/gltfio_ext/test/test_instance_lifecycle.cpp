@@ -192,6 +192,43 @@ TEST_F(InstanceLifecycleTest, PartialClipAfterReleaseUsesOriginalTransform) {
     }
 }
 
+TEST_F(InstanceLifecycleTest, StepBoundariesAndSingleKeyChannels) {
+    auto bytes = readBinaryFile("panel-boundaries.glb");
+    ASSERT_FALSE(bytes.empty());
+    FilamentInstance* instance = nullptr;
+    auto* asset = createAsset(bytes, &instance, 1);
+    ASSERT_NE(asset, nullptr);
+    ASSERT_TRUE(mResourceLoader->loadResources(asset));
+    auto* animator = instance->getAnimator();
+    ASSERT_NE(animator, nullptr);
+    auto& tm = mEngine->getTransformManager();
+    Entity panel;
+    for (size_t i = 0; i < instance->getEntityCount(); ++i) {
+        Entity const entity = instance->getEntities()[i];
+        auto* name = asset->getName(entity);
+        if (name && std::string(name) == "Panel") panel = entity;
+    }
+    ASSERT_TRUE(panel);
+    auto const transform = tm.getInstance(panel);
+    ASSERT_TRUE(transform);
+    auto verify = [&](auto sample) {
+        for (float time : { 0.0f, 0.999f, 1.0f, 1.001f, 1.999f, 2.0f, 0.5f }) {
+            SCOPED_TRACE(time);
+            sample(time);
+            auto const pose = tm.getTransform(transform);
+            EXPECT_FLOAT_EQ(pose[3].x, time >= 1.0f && time < 2.0f ? 0.4f : 0.0f);
+            EXPECT_FLOAT_EQ(pose[0].x, 1.5f);
+        }
+    };
+    verify([&](float time) { animator->applyAnimation(0, time); });
+    ASSERT_TRUE(animator->resetToBindPose());
+    auto external = mLoader->loadAnimationAsset(bytes.data(), uint32_t(bytes.size()));
+    ASSERT_TRUE(external);
+    ASSERT_EQ(animator->loadAnimationsFromSource("timing", external.get()), 3u);
+    verify([&](float time) { ASSERT_TRUE(animator->applyAnimation("timing", "Move", time)); });
+    animator->unloadAnimationsFromSource("timing");
+}
+
 TEST_F(InstanceLifecycleTest, SharedTargetsIndependentAnimators) {
     auto bytes = readBinaryFile("AnimatedMorphCube.glb");
     ASSERT_FALSE(bytes.empty());

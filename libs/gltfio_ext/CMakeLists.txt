@@ -294,7 +294,8 @@ list(APPEND GLTF_TEST_FILES ${GLTFIO_EXT_GENERATED_FIXTURES})
 set(MORPH_PANELS
         "${CMAKE_CURRENT_BINARY_DIR}/panel-omitted.glb"
         "${CMAKE_CURRENT_BINARY_DIR}/panel-zero.glb"
-        "${CMAKE_CURRENT_BINARY_DIR}/panel-authored.glb")
+        "${CMAKE_CURRENT_BINARY_DIR}/panel-authored.glb"
+        "${CMAKE_CURRENT_BINARY_DIR}/panel-boundaries.glb")
 set(MORPH_PANEL_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/generate_morph_panels.py")
 add_custom_command(
         OUTPUT ${MORPH_PANELS}

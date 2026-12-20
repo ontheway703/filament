@@ -1715,11 +1715,8 @@ static void sampleAnimation(AnimatorImpl& impl, const Animation& anim, float tim
     impl.transformManager->openLocalTransformTransaction();
     for (const auto& channel : anim.channels) {
         const Sampler* sampler = channel.sourceData;
-        if (sampler->times.size() < 2) {
-            continue;
-        }
-
         const TimeValues& times = sampler->times;
+        if (times.empty()) continue;
 
         // Find the first keyframe after the given time, or the keyframe that matches it exactly.
         TimeValues::const_iterator iter = std::lower_bound(times.begin(), times.end(), time);
@@ -1731,9 +1728,11 @@ static void sampleAnimation(AnimatorImpl& impl, const Animation& anim, float tim
         if (iter == times.end()) {
             nextIndex = times.size() - 1;
             prevIndex = nextIndex;
-        } else if (iter == times.begin()) {
-            nextIndex = 0;
-            prevIndex = 0;
+        } else if (iter == times.begin() || *iter == time) {
+            // Exact keys belong to the new interval, including the last STEP
+            // key. A single-key channel holds its only value at every time.
+            nextIndex = static_cast<size_t>(iter - times.begin());
+            prevIndex = nextIndex;
         } else {
             const size_t pos = static_cast<size_t>(iter - times.begin());
             nextIndex = pos;
