@@ -24,6 +24,7 @@
 #include "FrameSkipper.h"
 #include "PostProcessManager.h"
 #include "RenderPass.h"
+#include "TextureCache.h"
 
 #include "details/SwapChain.h"
 
@@ -58,8 +59,6 @@
 
 namespace filament {
 
-class TextureCache;
-
 namespace backend {
 class Driver;
 } // namespace backend
@@ -75,6 +74,10 @@ class FRenderer : public Renderer {
     static constexpr unsigned MAX_FRAMETIME_HISTORY = 32u;
 
 public:
+    // The FrameGraph arena size only depends on how the FrameGraph is used. Currently, 512 KiB handles the most
+    // complex graph Renderer can produce.
+    static constexpr size_t FRAMEGRAPH_ARENA_SIZE = 512 * 1024;
+
     explicit FRenderer(FEngine& engine);
 
     ~FRenderer() noexcept;
@@ -116,8 +119,15 @@ public:
 
     void setVsyncTime(uint64_t steadyClockTimeNano) noexcept;
 
+    struct SkipFramePolicy {
+        TextureCache::CachePolicy cachePolicy;
+        backend::SkipFrameFlags skipFlags;
+    };
+
+    static SkipFramePolicy getSkipFramePolicy(SkipFrameHint hint) noexcept;
+
     // skip a frame
-    void skipFrame(uint64_t vsyncSteadyClockTimeNano);
+    void skipFrame(uint64_t vsyncSteadyClockTimeNano, SkipFrameHint hint);
 
     // Whether a frame should be rendered or not.
     bool shouldRenderFrame() const noexcept;
@@ -223,7 +233,7 @@ private:
     }
 
     void renderInternal(backend::DriverApi& driver, FView const* view, bool flush);
-    void renderJob(backend::DriverApi& driver, RootArenaScope& rootArenaScope, FView& view);
+    void renderJob(backend::DriverApi& driver, LinearAllocatorArena& arena, FView& view);
 
     static std::pair<float, math::float2> prepareUpscaler(math::float2 scale,
             TemporalAntiAliasingOptions const& taaOptions,
@@ -249,6 +259,7 @@ private:
     bool mIsFrameBufferFetchSupported : 1;
     bool mIsFrameBufferFetchMultiSampleSupported : 1;
     bool mIsAutoDepthResolveSupported : 1;
+    bool mIsPresentationTimeSupported : 1;
     Epoch mUserEpoch;
     math::float4 mShaderUserTime{};
     DisplayInfo mDisplayInfo;

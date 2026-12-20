@@ -51,8 +51,8 @@ MaterialCache::~MaterialCache() {
 }
 
 void MaterialCache::terminate(FEngine& engine) {
-    mPrograms.clearLruCache([&engine](backend::Handle<backend::HwProgram>& program) {
-        engine.getDriverApi().destroyProgram(program);
+    mPrograms.clearLruCache([&engine](ProgramCacheEntry& entry) {
+        engine.getDriverApi().destroyProgram(entry.program);
     });
     mDefinitions.clearLruCache([&engine](MaterialDefinition& definition) {
         definition.terminate(engine);
@@ -60,16 +60,31 @@ void MaterialCache::terminate(FEngine& engine) {
 }
 
 MaterialDefinition* UTILS_NULLABLE MaterialCache::acquireMaterial(FEngine& engine,
-        const void* UTILS_NONNULL data, size_t size) noexcept {
+        const void* UTILS_NONNULL data, size_t size, bool const copyPayload) noexcept {
+    constexpr size_t crc32ChunkSize = sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint32_t);
+    MaterialParser probeParser({}, data, size, false);
+    if (size > crc32ChunkSize && probeParser.parseChunkContainer()) {
+        const MaterialKey probeKey{ &probeParser };
+        return mDefinitions.acquire(probeKey,
+                [&]() -> std::pair<MaterialKey, std::unique_ptr<MaterialDefinition>> {
+                    std::unique_ptr<MaterialParser> parser = MaterialDefinition::createParser(
+                            engine.getBackend(), engine.getShaderLanguage(), data, size,
+                            copyPayload);
+                    assert_invariant(parser);
+                    std::unique_ptr<MaterialDefinition> definition =
+                            MaterialDefinition::create(engine, std::move(parser));
+                    if (!definition) {
+                        return { MaterialKey{ &probeParser }, nullptr };
+                    }
+                    const MaterialKey key{ &definition->getMaterialParser() };
+                    return { key, std::move(definition) };
+                });
+    }
+
     std::unique_ptr<MaterialParser> parser = MaterialDefinition::createParser(engine.getBackend(),
-            engine.getShaderLanguage(), data, size);
+            engine.getShaderLanguage(), data, size, copyPayload);
     assert_invariant(parser);
 
-    // The `key` must be constructed using parser.get() before parser is moved into the lambda
-    // function. This prevents a potential crash or undefined behavior, as accessing a moved-from
-    // object is unsafe. The validity of the generated key is guaranteed because the
-    // MaterialDefinition object (which owns the same parser object) created within the lambda is
-    // subsequently used as the associated value in the map.
     const MaterialKey key{ parser.get() };
 
     return mDefinitions.acquire(key, [&engine, parser = std::move(parser)]() mutable {
@@ -83,6 +98,35 @@ void MaterialCache::releaseMaterial(FEngine& engine,
             [&engine](MaterialDefinition& definition) {
                 definition.terminate(engine);
             });
+}
+
+backend::Handle<backend::HwProgram> MaterialCache::acquireProgram(
+        ProgramSpecialization const& key) noexcept {
+    ProgramCacheEntry const* entry = mPrograms.acquire(key);
+    return entry ? entry->program : backend::Handle<backend::HwProgram>{};
+}
+
+backend::Handle<backend::HwProgram> MaterialCache::getOrAcquireProgram(FEngine& engine,
+        ProgramSpecialization const& key, MaterialDefinition const& definition,
+        MaterialParser const& parser, backend::CompilerPriorityQueue priorityQueue,
+        bool isGet) noexcept {
+    auto factory = [this, &engine, &definition, &parser, &key, priorityQueue]() {
+        ProgramCacheEntry entry{
+            definition.compileProgram(engine, parser, key, priorityQueue),
+            mSpecializationConstantsInternPool.acquire(key.specializationConstants),
+        };
+        assert_invariant(entry.constants.get().data() == key.specializationConstants.data());
+        return entry;
+    };
+    ProgramCacheEntry const* entry = isGet ? mPrograms.get(key, factory)
+                                           : mPrograms.acquire(key, factory);
+    return entry ? entry->program : backend::Handle<backend::HwProgram>{};
+}
+
+void MaterialCache::releaseProgram(FEngine& engine, ProgramSpecialization const& key) noexcept {
+    mPrograms.release(key, [&engine](ProgramCacheEntry& entry) {
+        engine.getDriverApi().destroyProgram(entry.program);
+    });
 }
 
 } // namespace filament

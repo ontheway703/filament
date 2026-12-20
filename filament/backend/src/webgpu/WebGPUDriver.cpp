@@ -128,6 +128,15 @@ WebGPUDriver::WebGPUDriver(WebGPUPlatform& platform,
                                                          .disable_heap_handle_tags
                                                : false) } {
     mDevice.GetLimits(&mDeviceLimits);
+
+    if (driverConfig.asynchronousMode != AsynchronousMode::NONE) {
+        mJobQueue = JobQueue::create();
+        // As with Vulkan, always use AmortizationWorker for now: a dedicated ThreadWorker would
+        // need its own thread-safe access to mDevice/mQueueManager, which isn't established here,
+        // and this backend also targets Emscripten, where a raw std::thread isn't available by
+        // default. Real backend-thread-offloaded uploads can follow later.
+        mJobWorker = AmortizationWorker::create(mJobQueue, driverConfig.asynchronousFrameBudget);
+    }
 }
 
 WebGPUDriver::~WebGPUDriver() noexcept = default;
@@ -154,6 +163,19 @@ template class ConcreteDispatcher<WebGPUDriver>;
 
 
 void WebGPUDriver::terminate() {
+    // Flush all pending asynchronous tasks. Some tasks may end up posting follow-up operations to
+    // the `ServiceThread` (e.g., via CountdownCallbackHandler or any user-provided handlers). So we
+    // early stop the ServiceThread to ensure these are processed as well. Tasks posted to the main
+    // thread (due to no user handler) during this process are handled later by `Driver::purge`
+    // within `FEngine::shutdown`.
+    if (getJobWorker()) {
+        getJobWorker()->terminate();
+    }
+    if constexpr (UTILS_HAS_THREADING) {
+        // Flush any callbacks the drained jobs posted via scheduleCallback().
+        stopServiceThread();
+    }
+
     finish();
 }
 
@@ -180,6 +202,11 @@ void WebGPUDriver::setFrameCompletedCallback(Handle<HwSwapChain> sch,
 
 }
 
+bool WebGPUDriver::isPresentationTimeSupported() {
+    // WebGPU has no API to schedule the presentation of a frame.
+    return false;
+}
+
 void WebGPUDriver::setPresentationTime(int64_t monotonic_clock_ns) {
 }
 
@@ -195,6 +222,27 @@ void WebGPUDriver::endFrame(const uint32_t /* frameId */) {
 
     // Garbage collection (if necessary)
     mStagePool.gc();
+
+    // Queued async jobs run after the frame's own work.
+    if (getJobWorker()) {
+        getJobWorker()->processFrame();
+    }
+}
+
+void WebGPUDriver::skipFrame(SkipFrameFlags const flags) {
+    // Run amortized async jobs before flushing so any buffer/blit uploads are submitted to mQueue.
+    if (none(flags & SkipFrameFlags::DEFER_ASYNC_WORK) && getJobWorker()) {
+        getJobWorker()->processFrame();
+    }
+
+    mQueueManager.flush();
+    tick(0);
+
+    if (any(flags & SkipFrameFlags::EVICT_CACHES)) {
+        mStagePool.evictAll();
+    } else {
+        mStagePool.gc();
+    }
 }
 
 // If a command encoder is in flight then the encoder is finished and submitted to the GPU queue.
@@ -205,18 +253,26 @@ void WebGPUDriver::flush(int) {
 }
 
 void WebGPUDriver::finish(int /* dummy */) {
+    if (getJobWorker()) {
+        getJobWorker()->drain();
+    }
+
     mQueueManager.finish();
     mPipelineState = {};
 
+#if !defined(__EMSCRIPTEN__)
     // We use polling to advance webgpu's callback counter until all the read backs have been
     // processed. Note that blocking with mReadPixelMapsCounter.waitForAllToFinish will only
     // deadlock since we could not advance the counter.
     while (!mReadPixelMapsCounter.isIdle()) {
-#if !defined(__EMSCRIPTEN__)
         mAdapter.GetInstance().ProcessEvents();
-#endif
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+#else
+    // Under Emscripten, readPixels callbacks are delivered from the browser's event loop (see
+    // FILAMENT_WEBGPU_MAP_ASYNC_CALLBACK_MODE), which cannot run until we return. Waiting here
+    // would never finish, so pending readbacks complete after control returns to the browser.
+#endif
 }
 
 void WebGPUDriver::destroyRenderPrimitive(Handle<HwRenderPrimitive> rph) {
@@ -240,7 +296,16 @@ void WebGPUDriver::destroyVertexBuffer(Handle<HwVertexBuffer> vertexBufferHandle
         return;
     }
     FWGPU_SYSTRACE_SCOPE();
-    destructHandle<WebGPUVertexBuffer>(vertexBufferHandle);
+    auto* vertexBuffer = handleCast<WebGPUVertexBuffer>(vertexBufferHandle);
+    if (vertexBuffer->asynchronous && getJobQueue()) {
+        // Route the destruction through the queue to preserve FIFO ordering with any pending
+        // async update for this handle (e.g. setVertexBufferObjectAsync).
+        getJobQueue()->push([this, vertexBufferHandle]() mutable {
+            destructHandle<WebGPUVertexBuffer>(vertexBufferHandle);
+        });
+    } else {
+        destructHandle<WebGPUVertexBuffer>(vertexBufferHandle);
+    }
 }
 
 void WebGPUDriver::destroyIndexBuffer(Handle<HwIndexBuffer> indexBufferHandle) {
@@ -248,7 +313,16 @@ void WebGPUDriver::destroyIndexBuffer(Handle<HwIndexBuffer> indexBufferHandle) {
         return;
     }
     FWGPU_SYSTRACE_SCOPE();
-    destructHandle<WebGPUIndexBuffer>(indexBufferHandle);
+    auto* indexBuffer = handleCast<WebGPUIndexBuffer>(indexBufferHandle);
+    if (indexBuffer->asynchronous && getJobQueue()) {
+        // Route the destruction through the queue to preserve FIFO ordering with any pending
+        // async update for this handle (e.g. updateIndexBufferAsync).
+        getJobQueue()->push([this, indexBufferHandle]() mutable {
+            destructHandle<WebGPUIndexBuffer>(indexBufferHandle);
+        });
+    } else {
+        destructHandle<WebGPUIndexBuffer>(indexBufferHandle);
+    }
 }
 
 void WebGPUDriver::destroyBufferObject(Handle<HwBufferObject> bufferObjectHandle) {
@@ -256,11 +330,30 @@ void WebGPUDriver::destroyBufferObject(Handle<HwBufferObject> bufferObjectHandle
         return;
     }
     FWGPU_SYSTRACE_SCOPE();
-    destructHandle<WebGPUBufferObject>(bufferObjectHandle);
+    auto* bufferObject = handleCast<WebGPUBufferObject>(bufferObjectHandle);
+    if (bufferObject->asynchronous && getJobQueue()) {
+        // Route the destruction through the queue to preserve FIFO ordering with any pending
+        // async update for this handle (e.g. updateBufferObjectAsync).
+        getJobQueue()->push([this, bufferObjectHandle]() mutable {
+            destructHandle<WebGPUBufferObject>(bufferObjectHandle);
+        });
+    } else {
+        destructHandle<WebGPUBufferObject>(bufferObjectHandle);
+    }
 }
 
 void WebGPUDriver::destroyTexture(Handle<HwTexture> textureHandle) {
-    if (textureHandle) {
+    if (!textureHandle) {
+        return;
+    }
+    auto* texture = handleCast<WebGPUTexture>(textureHandle);
+    if (texture->asynchronous && getJobQueue()) {
+        // Route the destruction through the queue to preserve FIFO ordering with any pending
+        // async update for this handle (e.g. update3DImageAsync).
+        getJobQueue()->push([this, textureHandle]() mutable {
+            destructHandle<WebGPUTexture>(textureHandle);
+        });
+    } else {
         destructHandle<WebGPUTexture>(textureHandle);
     }
 }
@@ -371,23 +464,23 @@ Handle<HwTexture> WebGPUDriver::importTextureAsyncS() noexcept {
 }
 
 AsyncCallId WebGPUDriver::update3DImageAsyncS() noexcept {
-    // TODO: implement this.
-    return InvalidAsyncCallId;
+    assert_invariant(getJobQueue());
+    return getJobQueue()->issueJobId();
 }
 
 AsyncCallId WebGPUDriver::setVertexBufferObjectAsyncS() noexcept {
-    // TODO: implement this.
-    return InvalidAsyncCallId;
+    assert_invariant(getJobQueue());
+    return getJobQueue()->issueJobId();
 }
 
 AsyncCallId WebGPUDriver::updateBufferObjectAsyncS() noexcept {
-    // TODO: implement this.
-    return InvalidAsyncCallId;
+    assert_invariant(getJobQueue());
+    return getJobQueue()->issueJobId();
 }
 
 AsyncCallId WebGPUDriver::updateIndexBufferAsyncS() noexcept {
-    // TODO: implement this.
-    return InvalidAsyncCallId;
+    assert_invariant(getJobQueue());
+    return getJobQueue()->issueJobId();
 }
 
 Handle<HwProgram> WebGPUDriver::createProgramS() noexcept {
@@ -481,8 +574,8 @@ Handle<HwTexture> WebGPUDriver::createTextureExternalImagePlaneS() noexcept {
 }
 
 AsyncCallId WebGPUDriver::queueCommandAsyncS() noexcept {
-    // TODO: implement this.
-    return InvalidAsyncCallId;
+    assert_invariant(getJobQueue());
+    return getJobQueue()->issueJobId();
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -543,52 +636,104 @@ void WebGPUDriver::createVertexBufferInfoR(Handle<HwVertexBufferInfo> vertexBuff
     setDebugTag(vertexBufferInfoHandle.getId(), std::move(tag));
 }
 
+// Shared by every create*AsyncR: pushes a job that does nothing but fire the completion callback,
+// so it's correctly FIFO-ordered relative to other outstanding async calls (e.g. a pending
+// update*Async on the same or another handle) rather than firing immediately/out-of-band.
+void WebGPUDriver::deferCreationCompletionCallback(CallbackHandler* const handler,
+        AsyncCallback const callback, void* const user) {
+    assert_invariant(getJobQueue());
+    getJobQueue()->push([this, handler, callback, user]() {
+        scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
+    });
+}
+
+void WebGPUDriver::createVertexBufferCommon(Handle<HwVertexBuffer> vertexBufferHandle,
+        const uint32_t vertexCount, Handle<HwVertexBufferInfo> vertexBufferInfoHandle,
+        const bool asynchronous, utils::ImmutableCString&& tag) {
+    const auto vertexBufferInfo = handleCast<WebGPUVertexBufferInfo>(vertexBufferInfoHandle);
+    constructHandle<WebGPUVertexBuffer>(vertexBufferHandle, vertexCount,
+            vertexBufferInfo->getVertexBufferLayoutCount(), vertexBufferInfoHandle, asynchronous);
+    setDebugTag(vertexBufferHandle.getId(), std::move(tag));
+}
+
 void WebGPUDriver::createVertexBufferR(Handle<HwVertexBuffer> vertexBufferHandle,
         const uint32_t vertexCount, Handle<HwVertexBufferInfo> vertexBufferInfoHandle,
         utils::ImmutableCString&& tag) {
     FWGPU_SYSTRACE_SCOPE();
-    const auto vertexBufferInfo = handleCast<WebGPUVertexBufferInfo>(vertexBufferInfoHandle);
-    constructHandle<WebGPUVertexBuffer>(vertexBufferHandle, vertexCount,
-            vertexBufferInfo->bufferCount, vertexBufferInfoHandle);
-    setDebugTag(vertexBufferHandle.getId(), std::move(tag));
+    createVertexBufferCommon(vertexBufferHandle, vertexCount, vertexBufferInfoHandle,
+            /* asynchronous = */ false, std::move(tag));
 }
 
 void WebGPUDriver::createVertexBufferAsyncR(Handle<HwVertexBuffer> vertexBufferHandle,
         const uint32_t vertexCount, Handle<HwVertexBufferInfo> vertexBufferInfoHandle,
-        CallbackHandler* handler, CallbackHandler::Callback callback, void* user,
+        CallbackHandler* handler, AsyncCallback callback, void* user,
         utils::ImmutableCString&& tag) {
-    // TODO: implement this.
+    FWGPU_SYSTRACE_SCOPE();
+    createVertexBufferCommon(vertexBufferHandle, vertexCount, vertexBufferInfoHandle,
+            /* asynchronous = */ true, std::move(tag));
+    deferCreationCompletionCallback(handler, callback, user);
+}
+
+void WebGPUDriver::createIndexBufferCommon(Handle<HwIndexBuffer> indexBufferHandle,
+        const ElementType elementType, const uint32_t indexCount, const bool asynchronous,
+        utils::ImmutableCString&& tag) {
+    const auto elementSize = static_cast<uint8_t>(getElementTypeSize(elementType));
+    constructHandle<WebGPUIndexBuffer>(indexBufferHandle, mDevice, elementSize, indexCount,
+            asynchronous);
+    setDebugTag(indexBufferHandle.getId(), std::move(tag));
 }
 
 void WebGPUDriver::createIndexBufferR(Handle<HwIndexBuffer> indexBufferHandle,
         const ElementType elementType, const uint32_t indexCount, const BufferUsage usage,
         utils::ImmutableCString&& tag) {
     FWGPU_SYSTRACE_SCOPE();
-    const auto elementSize = static_cast<uint8_t>(getElementTypeSize(elementType));
-    constructHandle<WebGPUIndexBuffer>(indexBufferHandle, mDevice, elementSize, indexCount);
-    setDebugTag(indexBufferHandle.getId(), std::move(tag));
+    createIndexBufferCommon(indexBufferHandle, elementType, indexCount,
+            /* asynchronous = */ false, std::move(tag));
 }
 
 void WebGPUDriver::createIndexBufferAsyncR(Handle<HwIndexBuffer> indexBufferHandle,
         const ElementType elementType, const uint32_t indexCount, const BufferUsage usage,
-        CallbackHandler* handler, CallbackHandler::Callback callback, void* user,
+        CallbackHandler* handler, AsyncCallback callback, void* user,
         utils::ImmutableCString&& tag) {
-    // TODO: implement this.
+    FWGPU_SYSTRACE_SCOPE();
+    createIndexBufferCommon(indexBufferHandle, elementType, indexCount,
+            /* asynchronous = */ true, std::move(tag));
+    deferCreationCompletionCallback(handler, callback, user);
+}
+
+void WebGPUDriver::createBufferObjectCommon(Handle<HwBufferObject> bufferObjectHandle,
+        const uint32_t byteCount, const BufferObjectBinding bindingType, const bool asynchronous,
+        utils::ImmutableCString&& tag) {
+    constructHandle<WebGPUBufferObject>(bufferObjectHandle, mDevice, bindingType, byteCount,
+            asynchronous);
+    setDebugTag(bufferObjectHandle.getId(), std::move(tag));
 }
 
 void WebGPUDriver::createBufferObjectR(Handle<HwBufferObject> bufferObjectHandle,
         const uint32_t byteCount, const BufferObjectBinding bindingType, const BufferUsage usage,
         utils::ImmutableCString&& tag) {
     FWGPU_SYSTRACE_SCOPE();
-    constructHandle<WebGPUBufferObject>(bufferObjectHandle, mDevice, bindingType, byteCount);
-    setDebugTag(bufferObjectHandle.getId(), std::move(tag));
+    createBufferObjectCommon(bufferObjectHandle, byteCount, bindingType,
+            /* asynchronous = */ false, std::move(tag));
 }
 
 void WebGPUDriver::createBufferObjectAsyncR(Handle<HwBufferObject> bufferObjectHandle,
         const uint32_t byteCount, const BufferObjectBinding bindingType, const BufferUsage usage,
-        CallbackHandler* handler, CallbackHandler::Callback callback, void* user,
+        CallbackHandler* handler, AsyncCallback callback, void* user,
         utils::ImmutableCString&& tag) {
-    // TODO: implement this.
+    FWGPU_SYSTRACE_SCOPE();
+    createBufferObjectCommon(bufferObjectHandle, byteCount, bindingType,
+            /* asynchronous = */ true, std::move(tag));
+    deferCreationCompletionCallback(handler, callback, user);
+}
+
+void WebGPUDriver::createTextureCommon(Handle<HwTexture> textureHandle, const SamplerType target,
+        const uint8_t levels, const TextureFormat format, const uint8_t samples,
+        const uint32_t width, const uint32_t height, const uint32_t depth,
+        const TextureUsage usage, const bool asynchronous, utils::ImmutableCString&& tag) {
+    constructHandle<WebGPUTexture>(textureHandle, target, levels, format, samples, width, height,
+            depth, usage, mDevice, asynchronous);
+    setDebugTag(textureHandle.getId(), std::move(tag));
 }
 
 void WebGPUDriver::createTextureR(Handle<HwTexture> textureHandle, const SamplerType target,
@@ -596,18 +741,19 @@ void WebGPUDriver::createTextureR(Handle<HwTexture> textureHandle, const Sampler
         const uint32_t width, const uint32_t height, const uint32_t depth,
         const TextureUsage usage, utils::ImmutableCString&& tag) {
     FWGPU_SYSTRACE_SCOPE();
-    constructHandle<WebGPUTexture>(textureHandle, target, levels, format, samples, width, height,
-            depth, usage, mDevice);
-    setDebugTag(textureHandle.getId(), std::move(tag));
+    createTextureCommon(textureHandle, target, levels, format, samples, width, height, depth,
+            usage, /* asynchronous = */ false, std::move(tag));
 }
 
 void WebGPUDriver::createTextureAsyncR(Handle<HwTexture> textureHandle, const SamplerType target,
         const uint8_t levels, const TextureFormat format, const uint8_t samples,
         const uint32_t width, const uint32_t height, const uint32_t depth,
-        const TextureUsage usage, CallbackHandler* handler, CallbackHandler::Callback callback,
+        const TextureUsage usage, CallbackHandler* handler, AsyncCallback callback,
         void* user, utils::ImmutableCString&& tag) {
-    // TODO: implement this.
     FWGPU_SYSTRACE_SCOPE();
+    createTextureCommon(textureHandle, target, levels, format, samples, width, height, depth,
+            usage, /* asynchronous = */ true, std::move(tag));
+    deferCreationCompletionCallback(handler, callback, user);
 }
 
 void WebGPUDriver::createTextureViewR(Handle<HwTexture> textureHandle,
@@ -620,13 +766,12 @@ void WebGPUDriver::createTextureViewR(Handle<HwTexture> textureHandle,
     setDebugTag(textureHandle.getId(), std::move(tag));
 }
 
-void WebGPUDriver::createTextureViewSwizzleR(Handle<HwTexture> textureHandle,
+void WebGPUDriver::createTextureViewSwizzleCommon(Handle<HwTexture> textureHandle,
         Handle<HwTexture> sourceTextureHandle, const backend::TextureSwizzle r,
         const backend::TextureSwizzle g, const backend::TextureSwizzle b,
         const backend::TextureSwizzle a, utils::ImmutableCString&& tag) {
-
     if (!isTextureSwizzleSupported()) {
-        FWGPU_LOGW << "WebGPUDriver::createTextureViewSwizzleR called while texture swizzling is "
+        FWGPU_LOGW << "WebGPUDriver::createTextureViewSwizzle called while texture swizzling is "
                       "not supported by the device/driver";
     }
 
@@ -647,12 +792,22 @@ void WebGPUDriver::createTextureViewSwizzleR(Handle<HwTexture> textureHandle,
     setDebugTag(textureHandle.getId(), std::move(tag));
 }
 
+void WebGPUDriver::createTextureViewSwizzleR(Handle<HwTexture> textureHandle,
+        Handle<HwTexture> sourceTextureHandle, const backend::TextureSwizzle r,
+        const backend::TextureSwizzle g, const backend::TextureSwizzle b,
+        const backend::TextureSwizzle a, utils::ImmutableCString&& tag) {
+    createTextureViewSwizzleCommon(textureHandle, sourceTextureHandle, r, g, b, a,
+            std::move(tag));
+}
+
 void WebGPUDriver::createTextureViewSwizzleAsyncR(Handle<HwTexture> textureHandle,
         Handle<HwTexture> sourceTextureHandle, const backend::TextureSwizzle r,
         const backend::TextureSwizzle g, const backend::TextureSwizzle b,
         const backend::TextureSwizzle a, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user, utils::ImmutableCString&& tag) {
-    // TODO: implement this.
+        AsyncCallback const callback, void* user, utils::ImmutableCString&& tag) {
+    createTextureViewSwizzleCommon(textureHandle, sourceTextureHandle, r, g, b, a,
+            std::move(tag));
+    deferCreationCompletionCallback(handler, callback, user);
 }
 
 void WebGPUDriver::createTextureExternalImage2R(Handle<HwTexture> textureHandle,
@@ -687,7 +842,7 @@ void WebGPUDriver::importTextureR(Handle<HwTexture> textureHandle, const intptr_
 void WebGPUDriver::importTextureAsyncR(Handle<HwTexture> textureHandle, const intptr_t id,
         const SamplerType target, const uint8_t levels, const TextureFormat format,
         const uint8_t samples, const uint32_t width, const uint32_t height, const uint32_t depth,
-        const TextureUsage usage, CallbackHandler* handler, CallbackHandler::Callback callback,
+        const TextureUsage usage, CallbackHandler* handler, AsyncCallback callback,
         void* user, utils::ImmutableCString&& tag) {
     PANIC_POSTCONDITION("Import WebGPU Texture is not supported");
     // TODO: implement this.
@@ -813,7 +968,24 @@ void WebGPUDriver::destroyFence(Handle<HwFence> fenceHandle) {
 }
 
 void WebGPUDriver::fenceCancel(FenceHandle fh) {
-    // it's okay to implement cancel as a no-op, because not all API support truly canceling.
+    // Even though this is a synchronous call, the fence handle must be (and stay) valid
+    assert_invariant(fh);
+    const auto fence = handleCast<WebGPUFence>(fh);
+    assert_invariant(fence);
+
+    // This cannot be a no-op the way it is for backends that can simply abandon a waiter.
+    //
+    // A WebGPU fence is only ever satisfied from the OnSubmittedWorkDone callback, and Dawn only
+    // delivers that callback while something pumps Instance::ProcessEvents() -- for us that is
+    // exclusively WebGPUQueueManager::finish(), which runs on the driver thread.
+    //
+    // Signaling ERROR here matches OpenGLDriver::fenceCancel and is handled by callers as "fence
+    // wait unsupported / unavailable", which is the correct interpretation of a cancelled fence.
+    if (auto const state = fence->getState()) {
+        state->setStatus(FenceStatus::ERROR);
+    }
+    // If no submission state has been attached yet there is nothing to signal: the state is
+    // attached by createFenceR on the driver thread, which is ordered before any cancel.
 }
 
 FenceStatus WebGPUDriver::getFenceStatus(Handle<HwFence> fenceHandle) {
@@ -876,7 +1048,22 @@ void WebGPUDriver::getPlatformSync(Handle<HwSync> syncHandle, CallbackHandler* h
 }
 
 bool WebGPUDriver::isTextureFormatSupported(const TextureFormat format) {
-    return toWGPUTextureFormat(format) != wgpu::TextureFormat::Undefined;
+    if (toWGPUTextureFormat(format) == wgpu::TextureFormat::Undefined) {
+        return false;
+    }
+    // A compressed format also needs its device feature, which WebGPUPlatform::requestDevice()
+    // enables when the adapter supports it. Without this check, texture loaders (for example
+    // KTX2 transcoding) choose a format that the device rejects.
+    if (isETC2Compression(format)) {
+        return mDevice.HasFeature(wgpu::FeatureName::TextureCompressionETC2);
+    }
+    if (isASTCCompression(format)) {
+        return mDevice.HasFeature(wgpu::FeatureName::TextureCompressionASTC);
+    }
+    if (isS3TCCompression(format) || isRGTCCompression(format) || isBPTCCompression(format)) {
+        return mDevice.HasFeature(wgpu::FeatureName::TextureCompressionBC);
+    }
+    return true;
 }
 
 bool WebGPUDriver::isTextureSwizzleSupported() {
@@ -892,7 +1079,8 @@ bool WebGPUDriver::isTextureFormatMipmappable(const TextureFormat format) {
     // passing 2D and sampleCount 1 to only check the format
     const WebGPURenderPassMipmapGenerator::FormatCompatibility renderPassCompatibility{
         WebGPURenderPassMipmapGenerator::getCompatibilityFor(webGpuFormat,
-                wgpu::TextureDimension::e2D, 1)
+                wgpu::TextureDimension::e2D, 1,
+                mDevice.HasFeature(wgpu::FeatureName::Float32Filterable))
     };
 
     if (renderPassCompatibility.compatible) {
@@ -944,6 +1132,7 @@ bool WebGPUDriver::isMSAASwapChainSupported(uint32_t) {
 }
 
 bool WebGPUDriver::isProtectedContentSupported() {
+    // TODO: Protected content is not supported on WebGPU yet.
     return false;
 }
 
@@ -965,7 +1154,8 @@ bool WebGPUDriver::isDepthStencilBlitSupported(const TextureFormat format) {
 }
 
 bool WebGPUDriver::isProtectedTexturesSupported() {
-    return true;
+    // TODO: Protected textures are not supported on WebGPU yet.
+    return false;
 }
 
 bool WebGPUDriver::isDepthClampSupported() {
@@ -973,7 +1163,7 @@ bool WebGPUDriver::isDepthClampSupported() {
 }
 
 bool WebGPUDriver::isAsynchronousModeEnabled() {
-    return false;
+    return getJobQueue() != nullptr;
 }
 
 bool WebGPUDriver::isWorkaroundNeeded(Workaround) {
@@ -982,19 +1172,31 @@ bool WebGPUDriver::isWorkaroundNeeded(Workaround) {
 
 FeatureLevel WebGPUDriver::getFeatureLevel() {
 
+    // Every Filament sampler consumes both a sampled texture and a sampler binding, so the
+    // tighter of the two per-stage limits is what counts (see getMaxTextureCount() and
+    // getMaxSamplerCount()). This is only taken into account when the device limits are validated
+    // (material.check_device_sampler_limits).
+    auto const* const featureFlags = getDriverConfig().featureFlagManager;
+    bool const checkDeviceSamplerLimits =
+            featureFlags && featureFlags->features.material.check_device_sampler_limits;
+    size_t const maxSamplerCount = checkDeviceSamplerLimits
+            ? std::min(mDeviceLimits.maxSampledTexturesPerShaderStage,
+                      mDeviceLimits.maxSamplersPerShaderStage)
+            : mDeviceLimits.maxSamplersPerShaderStage;
+
     // If the max sampler counts do not meet FeatureLevel2 standards, then this is an FeatureLevel1
     // device.
     const auto& featureLevel2 = FEATURE_LEVEL_CAPS[+FeatureLevel::FEATURE_LEVEL_2];
-    if (mDeviceLimits.maxSamplersPerShaderStage < featureLevel2.MAX_VERTEX_SAMPLER_COUNT ||
-            mDeviceLimits.maxSamplersPerShaderStage < featureLevel2.MAX_FRAGMENT_SAMPLER_COUNT) {
+    if (maxSamplerCount < featureLevel2.MAX_VERTEX_SAMPLER_COUNT ||
+            maxSamplerCount < featureLevel2.MAX_FRAGMENT_SAMPLER_COUNT) {
         return FeatureLevel::FEATURE_LEVEL_1;
     }
 
     // If the max sampler counts do not meet FeatureLevel3 standards, then this is an FeatureLevel2
     // device.
     const auto& featureLevel3 = FEATURE_LEVEL_CAPS[+FeatureLevel::FEATURE_LEVEL_3];
-    if (mDeviceLimits.maxSamplersPerShaderStage < featureLevel3.MAX_VERTEX_SAMPLER_COUNT ||
-            mDeviceLimits.maxSamplersPerShaderStage < featureLevel3.MAX_FRAGMENT_SAMPLER_COUNT) {
+    if (maxSamplerCount < featureLevel3.MAX_VERTEX_SAMPLER_COUNT ||
+            maxSamplerCount < featureLevel3.MAX_FRAGMENT_SAMPLER_COUNT) {
         return FeatureLevel::FEATURE_LEVEL_2;
     }
     return FeatureLevel::FEATURE_LEVEL_3;
@@ -1036,6 +1238,29 @@ size_t WebGPUDriver::getMaxArrayTextureLayers() {
     return mDeviceLimits.maxTextureArrayLayers;
 }
 
+// Note: these are the limits granted to the device, which may be lower than what the adapter
+// supports (see WebGPUPlatform).
+size_t WebGPUDriver::getMaxTextureCount(ShaderStage) {
+    return mDeviceLimits.maxSampledTexturesPerShaderStage;
+}
+
+size_t WebGPUDriver::getMaxSamplerCount(ShaderStage) {
+    return mDeviceLimits.maxSamplersPerShaderStage;
+}
+
+size_t WebGPUDriver::getExternalTextureCost() {
+    // Per the WebGPU spec, a texture_external binding counts as 4 sampled textures (plus 1 sampler
+    // and 1 uniform buffer) against the per-stage limits. See the "exceeds the binding slot limits"
+    // algorithm in section 8.1.1 (Bind Group Layout Creation) of the W3C Candidate Recommendation
+    // Draft of 15 September 2026:
+    // https://www.w3.org/TR/2026/CRD-webgpu-20260915/#exceeds-the-binding-slot-limits
+    return 4;
+}
+
+size_t WebGPUDriver::getExternalSamplerCost() {
+    return 1;
+}
+
 size_t WebGPUDriver::getUniformBufferOffsetAlignment(){
     return mDeviceLimits.minUniformBufferOffsetAlignment;
 }
@@ -1050,8 +1275,15 @@ void WebGPUDriver::updateIndexBuffer(Handle<HwIndexBuffer> indexBufferHandle,
 void WebGPUDriver::updateIndexBufferAsyncR(AsyncCallId jobId,
         Handle<HwIndexBuffer> indexBufferHandle, BufferDescriptor&& bufferDescriptor,
         const uint32_t byteOffset, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
-    // TODO: implement this.
+        AsyncCallback const callback, void* user) {
+    assert_invariant(getJobQueue());
+    promoteToAsync(handleCast<WebGPUIndexBuffer>(indexBufferHandle));
+    getJobQueue()->push([this, indexBufferHandle, byteOffset,
+            bufferRelease = AsyncBufferRelease(this, std::move(bufferDescriptor)),
+            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
+        updateIndexBuffer(indexBufferHandle, bufferRelease.detach(), byteOffset);
+        completion.schedule(AsyncCallStatus::COMPLETED);
+    }, jobId);
 }
 
 void WebGPUDriver::updateBufferObject(Handle<HwBufferObject> bufferObjectHandle,
@@ -1063,8 +1295,15 @@ void WebGPUDriver::updateBufferObject(Handle<HwBufferObject> bufferObjectHandle,
 
 void WebGPUDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferObject> bufferObjectHandle,
         BufferDescriptor&& bufferDescriptor, const uint32_t byteOffset, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
-    // TODO: implement this.
+        AsyncCallback const callback, void* user) {
+    assert_invariant(getJobQueue());
+    promoteToAsync(handleCast<WebGPUBufferObject>(bufferObjectHandle));
+    getJobQueue()->push([this, bufferObjectHandle, byteOffset,
+            bufferRelease = AsyncBufferRelease(this, std::move(bufferDescriptor)),
+            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
+        updateBufferObject(bufferObjectHandle, bufferRelease.detach(), byteOffset);
+        completion.schedule(AsyncCallStatus::COMPLETED);
+    }, jobId);
 }
 
 void WebGPUDriver::updateBufferObjectUnsynchronized(Handle<HwBufferObject> bufferObjectHandle,
@@ -1082,16 +1321,22 @@ void WebGPUDriver::setVertexBufferObject(Handle<HwVertexBuffer> vertexBufferHand
         const uint32_t index, Handle<HwBufferObject> bufferObjectHandle) {
     const auto vertexBuffer = handleCast<WebGPUVertexBuffer>(vertexBufferHandle);
     const auto bufferObject = handleCast<WebGPUBufferObject>(bufferObjectHandle);
-    assert_invariant(index < vertexBuffer->getBuffers().size());
-    assert_invariant(bufferObject->getBuffer().GetUsage() & wgpu::BufferUsage::Vertex);
-    vertexBuffer->getBuffers()[index] = bufferObject->getBuffer();
+    auto const vertexBufferInfo =
+            handleCast<WebGPUVertexBufferInfo>(vertexBuffer->getVertexBufferInfoHandle());
+    assert_invariant(index < vertexBufferInfo->bufferCount);
+    bufferObject->attachToVertexBuffer(*vertexBuffer, *vertexBufferInfo, index, mDevice,
+            &mQueueManager, &mStagePool);
 }
 
 void WebGPUDriver::setVertexBufferObjectAsyncR(AsyncCallId jobId,
         Handle<HwVertexBuffer> vertexBufferHandle, const uint32_t index,
         Handle<HwBufferObject> bufferObjectHandle, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
-    // TODO: implement this.
+        AsyncCallback const callback, void* user) {
+    assert_invariant(getJobQueue());
+
+    // No GPU work, only buffer handles to set, which the draws read.
+    runAsyncCallNow(getJobQueue(), jobId, handler, callback, user,
+            [&] { setVertexBufferObject(vertexBufferHandle, index, bufferObjectHandle); });
 }
 
 // Updates a 3D texture region with pixel data from a buffer.
@@ -1102,9 +1347,10 @@ void WebGPUDriver::update3DImage(Handle<HwTexture> textureHandle, const uint32_t
         const uint32_t xoffset, const uint32_t yoffset, const uint32_t zoffset,
         const uint32_t width, const uint32_t height, const uint32_t depth,
         PixelBufferDescriptor&& pixelBufferDescriptor) {
+    bool const isCompressed = pixelBufferDescriptor.type == PixelDataType::COMPRESSED;
     PixelBufferDescriptor* inputData{ &pixelBufferDescriptor };
     PixelBufferDescriptor reshapedData;
-    if (reshape(pixelBufferDescriptor, reshapedData)) {
+    if (!isCompressed && reshape(pixelBufferDescriptor, reshapedData)) {
         inputData = &reshapedData;
     }
     const auto texture{ handleCast<WebGPUTexture>(textureHandle) };
@@ -1127,18 +1373,26 @@ void WebGPUDriver::update3DImage(Handle<HwTexture> textureHandle, const uint32_t
         scheduleDestroy(std::move(pixelBufferDescriptor));
         return;
     }
-    const wgpu::TextureFormat inputPixelFormat{ toWebGPUFormat(inputData->format,
-            inputData->type) };
+    wgpu::TextureFormat const inputPixelFormat = isCompressed
+            ? wgpu::TextureFormat::Undefined
+            : toWebGPUFormat(inputData->format, inputData->type);
     const wgpu::TextureFormat outputLinearFormat{ toLinearFormat(
             texture->getTexture().GetFormat()) };
 
-    const bool doBlit{ conversionNecessary(inputPixelFormat, outputLinearFormat, inputData->type) };
+    bool const doBlit = !isCompressed &&
+            conversionNecessary(inputPixelFormat, outputLinearFormat, inputData->type);
 #if FWGPU_ENABLED(FWGPU_DEBUG_UPDATE_IMAGE)
     if (texture->width > 1000 && texture->height > 500) {
         FWGPU_LOGD << "Update3DImage(..., level=" << level << ", xoffset=" << xoffset
                    << ", yoffset=" << yoffset << ", zoffset=" << zoffset << ", width=" << width
                    << ", height=" << height << ", depth=" << depth << ",  ...):";
-        FWGPU_LOGD << "     PixelBufferDescriptor format (input): " << toString(inputData->format);
+        if (isCompressed) {
+            FWGPU_LOGD << "     PixelBufferDescriptor compressedFormat: "
+                       << static_cast<uint32_t>(inputData->compressedFormat);
+        } else {
+            FWGPU_LOGD << "     PixelBufferDescriptor format (input): "
+                       << toString(inputData->format);
+        }
         FWGPU_LOGD << "     PixelBufferDescriptor type (input):   " << toString(inputData->type);
         FWGPU_LOGD << "     Pixel WebGPUFormat (input):           "
                    << webGPUTextureFormatToString(inputPixelFormat);
@@ -1148,12 +1402,13 @@ void WebGPUDriver::update3DImage(Handle<HwTexture> textureHandle, const uint32_t
                    << webGPUTextureFormatToString(texture->getTexture().GetFormat());
         FWGPU_LOGD << "     Linear Texture format (output):       "
                    << webGPUTextureFormatToString(outputLinearFormat);
-        FWGPU_LOGD << "     Conversion Necessary:                 " << conversionNecessary;
         FWGPU_LOGD << "     Do Blit:                              " << doBlit;
     }
 #endif
-    FILAMENT_CHECK_PRECONDITION(inputData->type == PixelDataType::COMPRESSED ||
-                                inputPixelFormat != wgpu::TextureFormat::Undefined)
+    FILAMENT_CHECK_PRECONDITION(!isCompressed || isCompressedFormat(texture->format))
+            << "Compressed pixel data requires a compressed texture format, got format "
+            << static_cast<uint32_t>(texture->format);
+    FILAMENT_CHECK_PRECONDITION(isCompressed || inputPixelFormat != wgpu::TextureFormat::Undefined)
             << "Failed to determine uncompressed input pixel format for WebGPU. Pixel format "
             << toString(inputData->format) << " type " << toString(inputData->type);
     const size_t blockWidth{ texture->getBlockWidth() };
@@ -1163,25 +1418,41 @@ void WebGPUDriver::update3DImage(Handle<HwTexture> textureHandle, const uint32_t
     // See: https://www.w3.org/TR/webgpu/#abstract-opdef-validating-gputexelcopytextureinfo
     if (blockWidth > 1 || blockHeight > 1) {
         FILAMENT_CHECK_PRECONDITION(xoffset % blockWidth == 0)
-                << "xoffset must be aligned to blockwidth, but offset is " << blockWidth
-                << "and offset is " << xoffset;
+                << "xoffset must be aligned to blockWidth (" << blockWidth
+                << "), but xoffset is " << xoffset;
         FILAMENT_CHECK_PRECONDITION(yoffset % blockHeight == 0)
-                << "yoffset must be aligned to blockHeight, but offset is " << blockHeight
-                << "and offset is " << yoffset;
+                << "yoffset must be aligned to blockHeight (" << blockHeight
+                << "), but yoffset is " << yoffset;
     }
-    const auto extent{
-        wgpu::Extent3D{ .width = width, .height = height, .depthOrArrayLayers = depth }
-    };
-    const size_t bpp = PixelBufferDescriptor::computePixelSize(inputData->format, inputData->type);
-    const uint32_t stride = inputData->stride ? inputData->stride : width;
-    const uint32_t bytesPerRow = static_cast<uint32_t>(bpp * stride);
-    const size_t offsetBytes = (inputData->top * bytesPerRow) + (inputData->left * bpp);
+    wgpu::Extent3D extent = { .width = width, .height = height, .depthOrArrayLayers = depth };
+    uint32_t bytesPerRow = 0;
+    uint32_t rowsPerImage = height;
+    size_t offsetBytes = 0;
+    if (isCompressed) {
+        // Compressed data is tightly packed in blocks. WebGPU requires the copy extent to be
+        // a multiple of the block size (i.e. the physical size for small mip levels), and the
+        // row pitch to be expressed in bytes per row of blocks.
+        uint32_t const bw = static_cast<uint32_t>(std::max<size_t>(blockWidth, 1));
+        uint32_t const bh = static_cast<uint32_t>(std::max<size_t>(blockHeight, 1));
+        uint32_t const blocksWide = (width + bw - 1) / bw;
+        uint32_t const blocksHigh = (height + bh - 1) / bh;
+        bytesPerRow = static_cast<uint32_t>(blocksWide * getFormatSize(texture->format));
+        rowsPerImage = blocksHigh;
+        extent.width = blocksWide * bw;
+        extent.height = blocksHigh * bh;
+    } else {
+        size_t const bpp =
+                PixelBufferDescriptor::computePixelSize(inputData->format, inputData->type);
+        uint32_t const stride = inputData->stride ? inputData->stride : width;
+        bytesPerRow = static_cast<uint32_t>(bpp * stride);
+        offsetBytes = (inputData->top * bytesPerRow) + (inputData->left * bpp);
+    }
     const uint8_t* dataBuff = static_cast<const uint8_t*>(inputData->buffer) + offsetBytes;
     const size_t dataSize = inputData->size - offsetBytes;
-    const auto layout{ wgpu::TexelCopyBufferLayout{
+    wgpu::TexelCopyBufferLayout const layout = {
         .bytesPerRow = bytesPerRow,
-        .rowsPerImage = height,
-    } };
+        .rowsPerImage = rowsPerImage,
+    };
     if (doBlit) {
         const wgpu::TextureDescriptor stagingTextureDescriptor{
             .label = "blit_staging_input_texture",
@@ -1243,8 +1514,16 @@ void WebGPUDriver::update3DImageAsyncR(AsyncCallId jobId,
         const uint32_t xoffset, const uint32_t yoffset, const uint32_t zoffset,
         const uint32_t width, const uint32_t height, const uint32_t depth,
         PixelBufferDescriptor&& pixelBufferDescriptor, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
-    // TODO: implement this.
+        AsyncCallback const callback, void* user) {
+    assert_invariant(getJobQueue());
+    promoteToAsync(handleCast<WebGPUTexture>(textureHandle));
+    getJobQueue()->push([this, textureHandle, level, xoffset, yoffset, zoffset, width, height,
+            depth, bufferRelease = AsyncBufferRelease(this, std::move(pixelBufferDescriptor)),
+            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
+        update3DImage(textureHandle, level, xoffset, yoffset, zoffset, width, height, depth,
+                bufferRelease.detach());
+        completion.schedule(AsyncCallStatus::COMPLETED);
+    }, jobId);
 }
 
 void WebGPUDriver::setupExternalImage(void* image) {
@@ -1352,6 +1631,10 @@ void WebGPUDriver::beginRenderPass(Handle<HwRenderTarget> renderTargetHandle,
             mSwapChainView = mSwapChain->isHeadless() ?
                 mSwapChain->getNextTextureView() :
                 mSwapChain->getNextTextureView(mPlatform.getSurfaceExtent(mNativeWindow));
+
+            // We need to set the extent for the render target for use in scissor()
+            renderTarget->width = mSwapChain->getWidth();
+            renderTarget->height = mSwapChain->getHeight();
         }
         defaultColorView  = mSwapChainView;
         defaultDepthStencilView = mSwapChain->getDepthTextureView();
@@ -1747,6 +2030,7 @@ void WebGPUDriver::readTextureToBuffer(wgpu::Texture srcTexture, uint32_t level,
         uint32_t width;
         uint32_t height;
         WebGPUDriver *driver;
+        std::weak_ptr<bool> driverLifetime;
     };
     auto userData = std::make_unique<UserData>(UserData{
             .pixelBufferDescriptor = std::move(pixelBufferDescriptor),
@@ -1756,6 +2040,7 @@ void WebGPUDriver::readTextureToBuffer(wgpu::Texture srcTexture, uint32_t level,
             .width = width,
             .height = actualHeight,
             .driver = this,
+            .driverLifetime = mLifetimeToken,
     });
 
     mReadPixelMapsCounter.startTask();
@@ -1763,9 +2048,17 @@ void WebGPUDriver::readTextureToBuffer(wgpu::Texture srcTexture, uint32_t level,
     // pending to be submitted.
     mQueueManager.flush();
     userData->buffer.MapAsync(
-            wgpu::MapMode::Read, 0, bufferSize, wgpu::CallbackMode::AllowProcessEvents,
+            wgpu::MapMode::Read, 0, bufferSize, FILAMENT_WEBGPU_MAP_ASYNC_CALLBACK_MODE,
             [](wgpu::MapAsyncStatus status, wgpu::StringView message, UserData* userdata) {
                 std::unique_ptr<UserData> data(static_cast<UserData*>(userdata));
+                if (UTILS_UNLIKELY(data->driverLifetime.expired())) {
+                    // The driver was destroyed before the readback completed, which can only
+                    // happen under Emscripten. Its callback handler may be gone as well, so we
+                    // clear the release callback rather than risk invoking client code that has
+                    // already been torn down. The client's buffer is leaked.
+                    data->pixelBufferDescriptor.setCallback(nullptr);
+                    return;
+                }
                 if (UTILS_LIKELY(status == wgpu::MapAsyncStatus::Success)) {
                     const char* src{ static_cast<const char*>(
                             data->buffer.GetConstMappedRange(0, data->buffer.GetSize())) };
@@ -2067,13 +2360,13 @@ void WebGPUDriver::bindRenderPrimitive(Handle<HwRenderPrimitive> renderPrimitive
     const auto renderPrimitive = handleCast<WebGPURenderPrimitive>(renderPrimitiveHandle);
     const auto vertexBufferInfo = handleCast<WebGPUVertexBufferInfo>(
             renderPrimitive->vertexBuffer->getVertexBufferInfoHandle());
-    for (size_t slotIndex = 0; slotIndex < vertexBufferInfo->getVertexBufferLayoutCount();
-            slotIndex++) {
-        WebGPUVertexBufferInfo::WebGPUSlotBindingInfo const& bindingInfo =
-                vertexBufferInfo->getWebGPUSlotBindingInfos()[slotIndex];
-        mRenderPassEncoder.SetVertexBuffer(slotIndex,
-                renderPrimitive->vertexBuffer->getBuffers()[bindingInfo.sourceBufferIndex],
-                bindingInfo.bufferOffset);
+    std::vector<WebGPUVertexBuffer::SlotBinding> const& slotBindings =
+            renderPrimitive->vertexBuffer->getSlotBindings();
+    size_t const slotCount = vertexBufferInfo->getVertexBufferLayoutCount();
+    assert_invariant(slotBindings.size() == slotCount);
+    for (size_t slotIndex = 0; slotIndex < slotCount; slotIndex++) {
+        WebGPUVertexBuffer::SlotBinding const& slotBinding = slotBindings[slotIndex];
+        mRenderPassEncoder.SetVertexBuffer(slotIndex, slotBinding.buffer, slotBinding.offset);
     }
     // Index buffer is optional: non-indexed (attribute-less) primitives have none.
     if (renderPrimitive->indexBuffer) {
@@ -2132,13 +2425,20 @@ void WebGPUDriver::scissor(Viewport scissor) {
     assert_invariant(mRenderPassEncoder);
     assert_invariant(mCurrentRenderTarget);
 
-    uint32_t rtHeight = mCurrentRenderTarget->height;
-    uint32_t rtWidth = mCurrentRenderTarget->width;
-    uint32_t left = std::max(0, scissor.left);
-    uint32_t bottom = std::max(0, scissor.bottom);
-    uint32_t top = rtHeight > (bottom + scissor.height) ? rtHeight - bottom - scissor.height : 0;
-    uint32_t width = std::min((uint32_t)scissor.width, rtWidth - left);
-    uint32_t height = std::min((uint32_t)scissor.height, rtHeight - top);
+    uint32_t const rtWidth = mCurrentRenderTarget->width;
+    uint32_t const rtHeight = mCurrentRenderTarget->height;
+
+    uint32_t const left = std::clamp(scissor.left, 0, int32_t(rtWidth));
+    uint32_t const right = std::clamp(scissor.left + int32_t(scissor.width), 0, int32_t(rtWidth));
+
+    // Filament gives us bottom-left-origin coordinates, we need to convert it to WebGPU's top-left
+    // coordinates.
+    uint32_t const bottom = rtHeight - std::clamp(scissor.bottom, 0, int32_t(rtHeight));
+    uint32_t const top =
+            rtHeight - std::clamp(scissor.bottom + int32_t(scissor.height), 0, int32_t(rtHeight));
+
+    uint32_t const width = right - left;
+    uint32_t const height = bottom - top;
 
     mRenderPassEncoder.SetScissorRect(left, top, width, height);
 }
@@ -2380,13 +2680,20 @@ void WebGPUDriver::copyToMemoryMappedBuffer(MemoryMappedBufferHandle mmbh, size_
 }
 
 void WebGPUDriver::queueCommandAsyncR(AsyncCallId jobId, utils::Invocable<void()>&& command,
-        CallbackHandler* handler, CallbackHandler::Callback const callback, void* user) {
-    // TODO: implement this.
+        CallbackHandler* handler, AsyncCallback const callback, void* user) {
+    assert_invariant(getJobQueue());
+    getJobQueue()->push([command = std::move(command),
+            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
+        if (command) {
+            command();
+        }
+        completion.schedule(AsyncCallStatus::COMPLETED);
+    }, jobId);
 }
 
 bool WebGPUDriver::cancelAsyncJob(AsyncCallId jobId) {
-    // TODO: implement this.
-    return false;
+    assert_invariant(getJobQueue());
+    return getJobQueue()->cancel(jobId);
 }
 
 } // namespace filament::backend

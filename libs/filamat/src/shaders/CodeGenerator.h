@@ -95,11 +95,11 @@ public:
 
     // generate the shader's code for the lit shading model
     static utils::io::sstream& generateSurfaceLit(utils::io::sstream& out, ShaderStage stage,
-            filament::Variant variant, filament::Shading shading, bool customSurfaceShading);
+            bool hasShadowing, filament::Shading shading, bool customSurfaceShading);
 
     // generate the shader's code for the unlit shading model
     static utils::io::sstream& generateSurfaceUnlit(utils::io::sstream& out, ShaderStage stage,
-            filament::Variant variant, bool hasShadowMultiplier);
+            bool hasShadowing, bool hasShadowMultiplier);
 
     // generate the shader's code for the screen-space reflections
     static utils::io::sstream& generateSurfaceReflections(utils::io::sstream& out, ShaderStage stage);
@@ -175,7 +175,7 @@ public:
 
     utils::io::sstream& generatePushConstants(utils::io::sstream& out,
             MaterialBuilder::PushConstantList const& pushConstants,
-            size_t const layoutLocation, uint32_t startOffset) const;
+            size_t layoutLocation, uint32_t startOffset) const;
 
     static utils::io::sstream& generatePostProcessGetters(utils::io::sstream& out, ShaderStage stage);
     static utils::io::sstream& generateSurfaceGetters(utils::io::sstream& out, ShaderStage stage);

@@ -19,6 +19,7 @@
 
 #include "ApiHandler.h"
 
+#define STB_IMAGE_WRITE_STATIC
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
@@ -253,7 +254,7 @@ void DebugServer::tick() {
                         return;
                     }
 
-                    size_t const pixelCount = width * height;
+                    size_t const pixelCount = size_t(width) * height;
                     PixelBuffer converted(pixelCount * 4);
                     uint8_t* dst = converted.data();
 

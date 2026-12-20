@@ -41,6 +41,7 @@
 #include <utils/ImmutableCString.h>
 #include <utils/Invocable.h>
 #include <utils/Logger.h>
+#include <utils/Mutex.h>
 #include <utils/Panic.h>
 #include <utils/sstream.h>
 
@@ -51,6 +52,7 @@
 #include <TargetConditionals.h>
 
 #include <algorithm>
+#include <memory>
 
 #ifndef FILAMENT_METAL_DEBUG_LOG
 #define FILAMENT_METAL_DEBUG_LOG 0
@@ -130,8 +132,7 @@ MetalDriver::MetalDriver(PlatformMetal* platform,
           mStereoscopicType(driverConfig.stereoscopicType),
           mAsynchronousMode(driverConfig.asynchronousMode) {
     mContext->driver = this;
-    mContext->driverLifetimeTracker = std::make_shared<DriverLifetimeTracker>();
-    mContext->driverLifetimeTracker->driver = this;
+    mContext->driverLifetimeTracker = std::make_shared<DriverLifetimeTracker>(this);
 
     TrackedMetalBuffer::setPlatform(platform);
     ScopedAllocationTimer::setPlatform(platform);
@@ -222,11 +223,7 @@ MetalDriver::MetalDriver(PlatformMetal* platform,
             new MetalBumpAllocator(mContext->device, driverConfig.metalUploadBufferSizeBytes);
     mContext->blitter = new MetalBlitter(*mContext);
 
-    if (@available(iOS 12, *)) {
-        mContext->timerQueryImpl = new MetalTimerQueryFence(*mContext);
-    } else {
-        mContext->timerQueryImpl = new TimerQueryNoop();
-    }
+    mContext->timerQueryImpl = new MetalTimerQueryImpl(*mContext);
 
     CVReturn success = CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, mContext->device,
             nullptr, &mContext->textureCache);
@@ -258,10 +255,20 @@ MetalDriver::MetalDriver(PlatformMetal* platform,
             ThreadWorker::Config threadWorkerConfig{
                 "JobQueueThreadWorker", utils::JobSystem::Priority::NORMAL, []() {}, // onBegin
                 []() {},                                                             // onEnd
+                // This thread has no autorelease pool of its own, so anything a job autoreleases
+                // would live until the thread exits. Resetting the job inside the pool releases
+                // its captures there too.
+                [](JobQueue::Job& job) {                                             // wrapJob
+                    @autoreleasepool {
+                        job();
+                        job = nullptr;
+                    }
+                },
             };
             mJobWorker = ThreadWorker::create(mJobQueue, std::move(threadWorkerConfig));
         } else {
-            mJobWorker = AmortizationWorker::create(mJobQueue);
+            mJobWorker = AmortizationWorker::create(mJobQueue,
+                    driverConfig.asynchronousFrameBudget);
         }
     }
 
@@ -352,6 +359,12 @@ void MetalDriver::execute(std::function<void(void)> const& fn) {
     }
 }
 
+bool MetalDriver::isPresentationTimeSupported() {
+    // Metal presents the drawable at a given time with -presentDrawable:atTime:, which is
+    // available on all the platforms we support.
+    return true;
+}
+
 void MetalDriver::setPresentationTime(int64_t monotonic_clock_ns) {
     assert_invariant(mContext->currentDrawSwapChain);
     mContext->currentDrawSwapChain->setPresentationTime(monotonic_clock_ns);
@@ -389,6 +402,31 @@ void MetalDriver::endFrame(uint32_t frameId) {
 #if defined(FILAMENT_METAL_PROFILING)
     os_signpost_interval_end(mContext->log, mContext->signpostId, "Frame encoding");
 #endif
+
+    // Queued async jobs run after the frame's own work.
+    if (getJobWorker()) {
+        getJobWorker()->processFrame();
+    }
+}
+
+void MetalDriver::skipFrame(SkipFrameFlags const flags) {
+    assert_invariant(!(any(flags & SkipFrameFlags::KEEP_CACHES) &&
+                       any(flags & SkipFrameFlags::EVICT_CACHES)));
+
+    tick(0);
+    submitPendingCommands(mContext);
+
+    if (any(flags & SkipFrameFlags::EVICT_CACHES)) {
+        mContext->bufferPool->evictAll();
+        CVMetalTextureCacheFlush(mContext->textureCache, 0);
+    } else if (none(flags & SkipFrameFlags::KEEP_CACHES)) {
+        mContext->bufferPool->gc();
+        CVMetalTextureCacheFlush(mContext->textureCache, 0);
+    }
+
+    if (none(flags & SkipFrameFlags::DEFER_ASYNC_WORK) && getJobWorker()) {
+        getJobWorker()->processFrame();
+    }
 }
 
 void MetalDriver::updateDescriptorSetBuffer(
@@ -407,8 +445,19 @@ void MetalDriver::updateDescriptorSetBuffer(
     auto* descriptorSet = handle_cast<MetalDescriptorSet>(dsh);
     auto* bo = handle_cast<MetalBufferObject>(boh);
     id<MTLBuffer> mtlBuffer = bo->getBuffer()->getGpuBufferForDraw();
+    auto const& bindings = descriptorSet->layout->getBindings();
+    auto found = std::find_if(bindings.begin(), bindings.end(),
+            [binding](const auto& b) { return b.binding == binding; });
+    // `binding` originates from the material file (see ChunkDescriptorBindingsInfo), which could
+    // be malicious or broken, so this is not a programming error the way an assert would
+    // suggest. Silently drop the update instead of dereferencing the end iterator below: the
+    // descriptor simply won't be active for this set.
+    if (UTILS_VERY_UNLIKELY(found == bindings.end())) {
+        return;
+    }
+
     descriptorSet->buffers[binding] = { mtlBuffer, offset, size };
-    ShaderStageFlags stageFlags = descriptorSet->layout->getBindings()[binding].stageFlags;
+    ShaderStageFlags stageFlags = found->stageFlags;
     if (any(stageFlags & ShaderStageFlags::VERTEX)) {
         descriptorSet->vertexResources.push_back(mtlBuffer);
     }
@@ -430,6 +479,15 @@ void MetalDriver::updateDescriptorSetTexture(
     auto* descriptorSet = handle_cast<MetalDescriptorSet>(dsh);
     auto* texture = handle_cast<MetalTexture>(th);
 
+    auto const& bindings = descriptorSet->layout->getBindings();
+    auto found = std::find_if(bindings.begin(), bindings.end(),
+            [binding](const auto& b) { return b.binding == binding; });
+    // As in updateDescriptorSetBuffer: `binding` originates from the material file and can be
+    // malicious or broken, so drop the update instead of dereferencing the end iterator below.
+    if (UTILS_VERY_UNLIKELY(found == bindings.end())) {
+        return;
+    }
+
     id<MTLTexture> mtlTexture = texture->getMtlTextureForRead();
     if (texture->target == SamplerType::SAMPLER_EXTERNAL) {
         auto externalImage = texture->getExternalImage();
@@ -439,11 +497,6 @@ void MetalDriver::updateDescriptorSetTexture(
     assert_invariant(mtlTexture != nil);
 
     descriptorSet->textures[binding] = MetalDescriptorSet::TextureBinding { mtlTexture, params };
-
-    auto const& bindings = descriptorSet->layout->getBindings();
-    auto found = std::find_if(bindings.begin(), bindings.end(),
-            [binding](const auto& b) { return b.binding == binding; });
-    assert_invariant(found != bindings.end());
 
     ShaderStageFlags stageFlags = found->stageFlags;
     if (any(stageFlags & ShaderStageFlags::VERTEX)) {
@@ -463,6 +516,11 @@ void MetalDriver::flush(int) {
 void MetalDriver::finish(int) {
     FILAMENT_CHECK_PRECONDITION(!isInRenderPass(mContext))
             << "finish must be called outside of a render pass.";
+
+    if (getJobWorker()) {
+        getJobWorker()->drain();
+    }
+
     // Wait for all frames to finish by submitting and waiting on a dummy command buffer.
     submitPendingCommands(mContext);
 
@@ -491,12 +549,12 @@ void MetalDriver::createVertexBufferR(Handle<HwVertexBuffer> vbh,
 
 void MetalDriver::createVertexBufferAsyncR(Handle<HwVertexBuffer> vbh,
         uint32_t vertexCount, Handle<HwVertexBufferInfo> vbih,
-        CallbackHandler* handler, CallbackHandler::Callback callback,
+        CallbackHandler* handler, AsyncCallback callback,
         void* user, utils::ImmutableCString&& tag) {
     MetalVertexBufferInfo const* const vbi = handle_cast<const MetalVertexBufferInfo>(vbih);
     construct_handle<MetalVertexBuffer>(vbh, *mContext, vertexCount, vbi->bufferCount, vbih, true);
     mHandleAllocator.associateTagToHandle(vbh.getId(), std::move(tag));
-    scheduleCallback(handler, user, callback);
+    scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
 }
 
 void MetalDriver::createIndexBufferR(Handle<HwIndexBuffer> ibh, ElementType elementType,
@@ -514,7 +572,7 @@ void MetalDriver::createIndexBufferR(Handle<HwIndexBuffer> ibh, ElementType elem
 
 void MetalDriver::createIndexBufferAsyncR(Handle<HwIndexBuffer> ibh, ElementType elementType,
         uint32_t indexCount, BufferUsage usage, CallbackHandler* handler,
-        CallbackHandler::Callback callback, void* user, utils::ImmutableCString&& tag) {
+        AsyncCallback callback, void* user, utils::ImmutableCString&& tag) {
     auto elementSize = (uint8_t) getElementTypeSize(elementType);
     auto* indexBuffer = construct_handle<MetalIndexBuffer>(ibh, *mContext, usage, elementSize,
             indexCount, true);
@@ -524,7 +582,7 @@ void MetalDriver::createIndexBufferAsyncR(Handle<HwIndexBuffer> ibh, ElementType
             << ", tag=" << tag.c_str_safe();
     buffer.setLabel(tag);
     mHandleAllocator.associateTagToHandle(ibh.getId(), std::move(tag));
-    scheduleCallback(handler, user, callback);
+    scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
 }
 
 void MetalDriver::createBufferObjectR(Handle<HwBufferObject> boh, uint32_t byteCount,
@@ -540,7 +598,7 @@ void MetalDriver::createBufferObjectR(Handle<HwBufferObject> boh, uint32_t byteC
 
 void MetalDriver::createBufferObjectAsyncR(Handle<HwBufferObject> boh, uint32_t byteCount,
         BufferObjectBinding bindingType, BufferUsage usage, CallbackHandler* handler,
-        CallbackHandler::Callback callback, void* user, utils::ImmutableCString&& tag) {
+        AsyncCallback callback, void* user, utils::ImmutableCString&& tag) {
     auto* bufferObject = construct_handle<MetalBufferObject>(boh, *mContext, bindingType, usage,
             byteCount, true);
     FILAMENT_CHECK_POSTCONDITION(bufferObject->getBuffer()->wasAllocationSuccessful())
@@ -548,7 +606,7 @@ void MetalDriver::createBufferObjectAsyncR(Handle<HwBufferObject> boh, uint32_t 
             << ", tag=" << tag.c_str_safe();
     bufferObject->getBuffer()->setLabel(tag);
     mHandleAllocator.associateTagToHandle(boh.getId(), std::move(tag));
-    scheduleCallback(handler, user, callback);
+    scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
 }
 
 // fixme: TextureUsage is a bitfield
@@ -604,7 +662,7 @@ void MetalDriver::createTextureR(Handle<HwTexture> th, SamplerType target, uint8
 
 void MetalDriver::createTextureAsyncR(Handle<HwTexture> th, SamplerType target, uint8_t levels,
         TextureFormat format, uint8_t samples, uint32_t width, uint32_t height, uint32_t depth,
-        TextureUsage usage, CallbackHandler* handler, CallbackHandler::Callback callback,
+        TextureUsage usage, CallbackHandler* handler, AsyncCallback callback,
         void* user, utils::ImmutableCString&& tag) {
     // Clamp sample count to what the device supports.
     auto& sc = mContext->sampleCountLookup;
@@ -622,7 +680,7 @@ void MetalDriver::createTextureAsyncR(Handle<HwTexture> th, SamplerType target, 
             th.getId(), stringify(target), levels, samples, width, height, depth, stringify(usage));
 
     mHandleAllocator.associateTagToHandle(th.getId(), std::move(tag));
-    scheduleCallback(handler, user, callback);
+    scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
 }
 
 void MetalDriver::createTextureViewR(Handle<HwTexture> th, Handle<HwTexture> srch,
@@ -652,7 +710,7 @@ void MetalDriver::createTextureViewSwizzleR(Handle<HwTexture> th, Handle<HwTextu
 void MetalDriver::createTextureViewSwizzleAsyncR(Handle<HwTexture> th, Handle<HwTexture> srch,
         backend::TextureSwizzle r, backend::TextureSwizzle g, backend::TextureSwizzle b,
         backend::TextureSwizzle a, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user, utils::ImmutableCString&& tag) {
+        AsyncCallback const callback, void* user, utils::ImmutableCString&& tag) {
     MetalTexture const* src = handle_cast<MetalTexture>(srch);
     MetalTexture* texture = construct_handle<MetalTexture>(th, *mContext, src, r, g, b, a, true);
     mContext->textures.insert(texture);
@@ -660,7 +718,7 @@ void MetalDriver::createTextureViewSwizzleAsyncR(Handle<HwTexture> th, Handle<Hw
     DEBUG_LOG(
             "createTextureViewSwizzleAsyncR(th = %d, srch = %d, r = %d, g = %d, b = %d, a = %d)\n",
             th.getId(), srch.getId(), r, g, b, a);
-    scheduleCallback(handler, user, callback);
+    scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
     mHandleAllocator.associateTagToHandle(th.getId(), std::move(tag));
 }
 
@@ -669,7 +727,15 @@ void MetalDriver::createTextureExternalImage2R(Handle<HwTexture> th,
         backend::TextureFormat format,
         uint32_t width, uint32_t height, backend::TextureUsage usage,
         Platform::ExternalImageHandleRef image, utils::ImmutableCString&& tag) {
-    // FIXME: implement createTextureExternalImage2R
+    CVPixelBufferRef const pixelBuffer = (CVPixelBufferRef) mPlatform.getExternalImage(image);
+    MetalTexture* texture = construct_handle<MetalTexture>(th, *mContext, format, width, height,
+            usage, pixelBuffer);
+    mContext->textures.insert(texture);
+    texture->setLabel(tag);
+    // This release matches the retain call in setupExternalImage2. The MetalTexture will have
+    // retained the buffer by now.
+    CVPixelBufferRelease(pixelBuffer);
+    mHandleAllocator.associateTagToHandle(th.getId(), std::move(tag));
 }
 
 void MetalDriver::createTextureExternalImageR(Handle<HwTexture> th, backend::SamplerType target,
@@ -726,10 +792,10 @@ void MetalDriver::importTextureR(Handle<HwTexture> th, intptr_t i,
 void MetalDriver::importTextureAsyncR(Handle<HwTexture> th, intptr_t i, SamplerType target,
         uint8_t levels, TextureFormat format, uint8_t samples, uint32_t width, uint32_t height,
         uint32_t depth, TextureUsage usage, CallbackHandler* handler,
-        CallbackHandler::Callback callback, void* user, utils::ImmutableCString&& tag) {
+        AsyncCallback callback, void* user, utils::ImmutableCString&& tag) {
     importTextureR(th, i, target, levels, format, samples, width, height, depth, usage,
             std::move(tag));
-    scheduleCallback(handler, user, callback);
+    scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
 }
 
 void MetalDriver::createRenderPrimitiveR(Handle<HwRenderPrimitive> rph,
@@ -1253,8 +1319,17 @@ void MetalDriver::terminate() {
     mContext->blitter->shutdown();
     mContext->shaderCompiler->terminate();
 
+    // Flush all pending asynchronous tasks. Some tasks may end up posting follow-up operations to
+    // the `ServiceThread` (e.g., via CountdownCallbackHandler or any user-provided handlers). So we
+    // early stop the ServiceThread to ensure these are processed as well. Tasks posted to the main
+    // thread (due to no user handler) during this process are handled later by `Driver::purge`
+    // within `FEngine::shutdown`.
     if (getJobWorker()) {
         getJobWorker()->terminate();
+    }
+    if constexpr (UTILS_HAS_THREADING) {
+        // Flush any callbacks the drained jobs posted via scheduleCallback().
+        stopServiceThread();
     }
 }
 
@@ -1419,11 +1494,7 @@ bool MetalDriver::isFrameBufferFetchMultiSampleSupported() {
 }
 
 bool MetalDriver::isFrameTimeSupported() {
-    // Frame time is calculated via hard fences, which are only available on iOS 12 and above.
-    if (@available(iOS 12, *)) {
-        return true;
-    }
-    return false;
+    return true;
 }
 
 bool MetalDriver::isAutoDepthResolveSupported() {
@@ -1440,7 +1511,7 @@ bool MetalDriver::isMSAASwapChainSupported(uint32_t) {
 }
 
 bool MetalDriver::isProtectedContentSupported() {
-    // the SWAP_CHAIN_CONFIG_PROTECTED_CONTENT flag is not supported
+    // TODO: Protected content is not supported on Metal yet.
     return false;
 }
 
@@ -1470,6 +1541,7 @@ bool MetalDriver::isDepthStencilBlitSupported(TextureFormat format) {
 }
 
 bool MetalDriver::isProtectedTexturesSupported() {
+    // TODO: Protected textures are not supported on Metal yet.
     return false;
 }
 
@@ -1543,6 +1615,44 @@ size_t MetalDriver::getMaxArrayTextureLayers() {
     return 256;
 }
 
+size_t MetalDriver::getMaxTextureCount(ShaderStage) {
+    // Textures accessible per stage from an argument buffer, per the Metal Feature Set Tables:
+    // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
+    auto const& family = mContext->highestSupportedGpuFamily;
+    if (family.apple >= 6 || family.mac >= 2) {
+        return 1'000'000;   // "1M" in the tables. Mac2 is from the 2023 version.
+    }
+    if (family.apple >= 4) {
+        return 96;
+    }
+    return 31;              // Apple2-3
+}
+
+size_t MetalDriver::getMaxSamplerCount(ShaderStage) {
+    // Samplers accessible per stage from an argument buffer, per the Metal Feature Set Tables:
+    // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
+    auto const& family = mContext->highestSupportedGpuFamily;
+    if (family.apple >= 7) {
+        return 996;     // Apple7-8. Apple9+ allows 500K, but we don't detect families above 7.
+    }
+    if (family.apple >= 6) {
+        return 128;
+    }
+    if (family.mac >= 2) {
+        return 1024;    // Not in the current tables; from the 2023 version.
+    }
+    return 16;          // Apple2-5 (argument buffers tier 1)
+}
+
+size_t MetalDriver::getExternalTextureCost() {
+    // External images are bound as a single (converted) texture.
+    return 1;
+}
+
+size_t MetalDriver::getExternalSamplerCost() {
+    return 1;
+}
+
 size_t MetalDriver::getUniformBufferOffsetAlignment() {
     return ::filament::backend::getUniformBufferOffsetAlignment();
 }
@@ -1560,22 +1670,44 @@ void MetalDriver::updateIndexBuffer(Handle<HwIndexBuffer> ibh, BufferDescriptor&
 
 void MetalDriver::updateIndexBufferAsyncR(AsyncCallId jobId, Handle<HwIndexBuffer> ibh,
         BufferDescriptor&& data, uint32_t byteOffset, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
+        AsyncCallback const callback, void* user) {
     FILAMENT_CHECK_PRECONDITION(data.buffer)
             << "updateIndexBufferAsyncR called with a null buffer.";
 
-    id<MTLCommandBuffer> cmdBuffer = [mContext->commandQueue commandBuffer];
-    auto* ib = handle_cast<MetalIndexBuffer>(ibh);
+    auto* ib = promoteToAsync(handle_cast<MetalIndexBuffer>(ibh));
     auto tag = mHandleAllocator.getHandleTag(ibh.getId());
 
+    // The completion callback fires from the command buffer's completed handler, an Objective-C
+    // block. A block copies what it captures, and AsyncCompletion is move-only because two copies
+    // could each fire the callback, so the job and the block share ownership of one instead. If
+    // the job is canceled or dropped, its reference is the last one and the destructor reports
+    // CANCELED; otherwise the block outlives the job and reports COMPLETED once the GPU is done.
+    //
+    // The job takes its command buffer when it runs. The queue hands out a limited number of
+    // command buffers that are not yet committed, and blocks once they are all out; the
+    // AmortizationWorker runs the jobs on this thread, so command buffers taken here, one per
+    // queued job, would block it before it got to the jobs that commit them.
     getJobQueue()->push(
-            [this, cmdBuffer, ib, data = std::move(data), byteOffset, handler, callback, user,
+            [this, ib, byteOffset,
+                    bufferRelease = AsyncBufferRelease(this, std::move(data)),
+                    completion = std::make_shared<AsyncCompletion>(this, handler, callback, user),
                     tag = std::move(tag)]() mutable {
+                id<MTLCommandBuffer> cmdBuffer = [mContext->commandQueue commandBuffer];
+                BufferDescriptor&& data = bufferRelease.detach();
                 ib->buffer.copyIntoBuffer(cmdBuffer, data.buffer, data.size, byteOffset,
                         [&tag]() { return tag.c_str_safe(); });
 
+                std::weak_ptr<DriverLifetimeTracker> weakDriverLifetime =
+                        mContext->driverLifetimeTracker;
                 [cmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-                  scheduleCallback(handler, user, callback);
+                  if (auto driverTracker = weakDriverLifetime.lock()) {
+                      utils::LockGuard const lock(driverTracker->mutex);
+                      if (driverTracker->driver) {
+                          completion->schedule(AsyncCallStatus::COMPLETED);
+                          return;
+                      }
+                  }
+                  completion->abandon();
                 }];
 
                 [cmdBuffer commit];
@@ -1601,7 +1733,7 @@ void MetalDriver::updateBufferObject(Handle<HwBufferObject> boh, BufferDescripto
 
 void MetalDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferObject> boh,
         BufferDescriptor&& data, uint32_t byteOffset, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
+        AsyncCallback const callback, void* user) {
     FILAMENT_CHECK_PRECONDITION(!isInRenderPass(mContext))
             << "updateBufferObjectAsyncR must be called outside of a render pass. tag="
             << mHandleAllocator.getHandleTag(boh.getId()).c_str_safe();
@@ -1609,18 +1741,32 @@ void MetalDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferObj
             << "updateBufferObjectAsyncR called with a null buffer. tag="
             << mHandleAllocator.getHandleTag(boh.getId()).c_str_safe();
 
-    id<MTLCommandBuffer> cmdBuffer = [mContext->commandQueue commandBuffer];
-    auto* bo = handle_cast<MetalBufferObject>(boh);
+    auto* bo = promoteToAsync(handle_cast<MetalBufferObject>(boh));
     auto tag = mHandleAllocator.getHandleTag(boh.getId());
 
+    // The completion is shared with the completed handler, and the job takes its command buffer
+    // when it runs, see updateIndexBufferAsyncR.
     getJobQueue()->push(
-            [this, cmdBuffer, bo, data = std::move(data), byteOffset, handler, callback, user,
+            [this, bo, byteOffset,
+                    bufferRelease = AsyncBufferRelease(this, std::move(data)),
+                    completion = std::make_shared<AsyncCompletion>(this, handler, callback, user),
                     tag = std::move(tag)]() mutable {
+                id<MTLCommandBuffer> cmdBuffer = [mContext->commandQueue commandBuffer];
+                BufferDescriptor&& data = bufferRelease.detach();
                 bo->getBuffer()->copyIntoBuffer(cmdBuffer, data.buffer, data.size, byteOffset,
                         [&tag]() { return tag.c_str_safe(); });
 
+                std::weak_ptr<DriverLifetimeTracker> weakDriverLifetime =
+                        mContext->driverLifetimeTracker;
                 [cmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-                  scheduleCallback(handler, user, callback);
+                  if (auto driverTracker = weakDriverLifetime.lock()) {
+                      utils::LockGuard const lock(driverTracker->mutex);
+                      if (driverTracker->driver) {
+                          completion->schedule(AsyncCallStatus::COMPLETED);
+                          return;
+                      }
+                  }
+                  completion->abandon();
                 }];
 
                 [cmdBuffer commit];
@@ -1656,9 +1802,10 @@ void MetalDriver::setVertexBufferObject(Handle<HwVertexBuffer> vbh, uint32_t ind
 
 void MetalDriver::setVertexBufferObjectAsyncR(AsyncCallId jobId, Handle<HwVertexBuffer> vbh,
         uint32_t index, Handle<HwBufferObject> boh, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
-    setVertexBufferObject(vbh, index, boh);
-    scheduleCallback(handler, user, callback);
+        AsyncCallback const callback, void* user) {
+    // No GPU work, only a pointer to set, which the draws read.
+    runAsyncCallNow(getJobQueue(), jobId, handler, callback, user,
+            [&] { setVertexBufferObject(vbh, index, boh); });
 }
 
 void MetalDriver::update3DImage(Handle<HwTexture> th, uint32_t level,
@@ -1682,13 +1829,12 @@ void MetalDriver::update3DImage(Handle<HwTexture> th, uint32_t level,
 void MetalDriver::update3DImageAsyncR(AsyncCallId jobId, Handle<HwTexture> th, uint32_t level,
         uint32_t xoffset, uint32_t yoffset, uint32_t zoffset, uint32_t width, uint32_t height,
         uint32_t depth, PixelBufferDescriptor&& data, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
+        AsyncCallback const callback, void* user) {
     FILAMENT_CHECK_PRECONDITION(!isInRenderPass(mContext))
             << "update3DImageAsyncR must be called outside of a render pass.";
     FILAMENT_CHECK_PRECONDITION(data.buffer) << "update3DImageAsyncR called with a null buffer.";
 
-    id<MTLCommandBuffer> cmdBuffer = [mContext->commandQueue commandBuffer];
-    auto* tex = handle_cast<MetalTexture>(th);
+    auto* tex = promoteToAsync(handle_cast<MetalTexture>(th));
     auto tag = mHandleAllocator.getHandleTag(th.getId());
 
     DEBUG_LOG("update3DImageAsyncR(th = %d, level = %d, xoffset = %d, yoffset = %d, zoffset = %d, "
@@ -1696,18 +1842,29 @@ void MetalDriver::update3DImageAsyncR(AsyncCallId jobId, Handle<HwTexture> th, u
               "%d, height = %d, depth = %d, data = ?)\n",
             th.getId(), level, xoffset, yoffset, zoffset, width, height, depth);
 
-    FILAMENT_CHECK_PRECONDITION(tex->asynchronous)
-            << "update3DImageAsyncR must be called with an asynchronous texture.";
-
+    // The completion is shared with the completed handler, and the job takes its command buffer
+    // when it runs, see updateIndexBufferAsyncR.
     getJobQueue()->push(
-            [this, cmdBuffer, tex, level, xoffset, yoffset, zoffset, width, height, depth,
-                    data = std::move(data), handler, callback, user,
+            [this, tex, level, xoffset, yoffset, zoffset, width, height, depth,
+                    bufferRelease = AsyncBufferRelease(this, std::move(data)),
+                    completion = std::make_shared<AsyncCompletion>(this, handler, callback, user),
                     tag = std::move(tag)]() mutable {
+                id<MTLCommandBuffer> cmdBuffer = [mContext->commandQueue commandBuffer];
+                PixelBufferDescriptor&& data = bufferRelease.detach();
                 tex->loadImage(cmdBuffer, level,
                         MTLRegionMake3D(xoffset, yoffset, zoffset, width, height, depth), data);
 
+                std::weak_ptr<DriverLifetimeTracker> weakDriverLifetime =
+                        mContext->driverLifetimeTracker;
                 [cmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-                  scheduleCallback(handler, user, callback);
+                  if (auto driverTracker = weakDriverLifetime.lock()) {
+                      utils::LockGuard const lock(driverTracker->mutex);
+                      if (driverTracker->driver) {
+                          completion->schedule(AsyncCallStatus::COMPLETED);
+                          return;
+                      }
+                  }
+                  completion->abandon();
                 }];
 
                 [cmdBuffer commit];
@@ -1717,7 +1874,8 @@ void MetalDriver::update3DImageAsyncR(AsyncCallId jobId, Handle<HwTexture> th, u
 }
 
 void MetalDriver::setupExternalImage2(Platform::ExternalImageHandleRef image) {
-    // FIXME: implement setupExternalImage2
+    CVPixelBufferRef const pixelBuffer = (CVPixelBufferRef) mPlatform.getExternalImage(image);
+    CVPixelBufferRetain(pixelBuffer);
 }
 
 void MetalDriver::setupExternalImage(void* image) {
@@ -2041,20 +2199,28 @@ void MetalDriver::readTextureCommon(id<MTLTexture> srcTexture, uint8_t level, ui
 #endif
 
     PixelBufferDescriptor* p = new PixelBufferDescriptor(std::move(data));
+    std::weak_ptr<DriverLifetimeTracker> weakDriverLifetime = mContext->driverLifetimeTracker;
     [getPendingCommandBuffer(mContext) addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-        size_t stride = p->stride ? p->stride : width;
-        size_t bpp = PixelBufferDescriptor::computeDataSize(p->format, p->type, 1, 1, 1);
-        size_t bpr = PixelBufferDescriptor::computeDataSize(p->format, p->type, stride, 1, p->alignment);
-        // Metal's texture coordinates have (0, 0) at the top-left of the texture, but readPixels
-        // assumes (0, 0) at bottom-left.
-        MTLRegion srcRegion = MTLRegionMake2D(x, readPixelsTexture.height - y - height, width, height);
-        const uint8_t* bufferStart = (const uint8_t*) p->buffer + (p->left * bpp) +
-                                                                  (p->top * bpr);
+        const size_t stride = p->stride ? p->stride : width;
+        const size_t bpp = PixelBufferDescriptor::computeDataSize(p->format, p->type, 1, 1, 1);
+        const size_t bpr = PixelBufferDescriptor::computeDataSize(
+                p->format, p->type, stride, 1, p->alignment);
+        // Metal's texture coordinates have (0, 0) at the top-left of the texture, but
+        // readPixels assumes (0, 0) at bottom-left.
+        const MTLRegion srcRegion =
+                MTLRegionMake2D(x, readPixelsTexture.height - y - height, width, height);
+        const uint8_t* const bufferStart =
+                (const uint8_t*) p->buffer + (p->left * bpp) + (p->top * bpr);
         [readPixelsTexture getBytes:(void*) bufferStart
                         bytesPerRow:bpr
                          fromRegion:srcRegion
                         mipmapLevel:0];
-        scheduleDestroy(std::move(*p));
+        if (auto driverTracker = weakDriverLifetime.lock()) {
+            utils::LockGuard const lock(driverTracker->mutex);
+            if (driverTracker->driver) {
+                driverTracker->driver->scheduleDestroy(std::move(*p));
+            }
+        }
         delete p;
     }];
 }
@@ -2749,14 +2915,15 @@ void MetalDriver::copyToMemoryMappedBuffer(MemoryMappedBufferHandle mmbh, size_t
 }
 
 void MetalDriver::queueCommandAsyncR(AsyncCallId jobId, utils::Invocable<void()>&& command,
-        CallbackHandler* handler, CallbackHandler::Callback const callback, void* user) {
+        CallbackHandler* handler, AsyncCallback const callback, void* user) {
     assert_invariant(getJobQueue());
     getJobQueue()->push(
-            [this, command = std::move(command), handler, callback, user]() {
+            [command = std::move(command),
+                    completion = AsyncCompletion(this, handler, callback, user)]() mutable {
                 if (command) {
                     command();
                 }
-                scheduleCallback(handler, user, callback);
+                completion.schedule(AsyncCallStatus::COMPLETED);
             },
             jobId);
 }

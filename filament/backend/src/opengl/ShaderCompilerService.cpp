@@ -47,8 +47,6 @@
 #include <array>
 #include <atomic>
 #include <cctype>
-#include <cstdio>
-#include <cstring>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -100,7 +98,8 @@ struct ShaderCompilerService::OpenGLProgramToken : ProgramToken {
     }
 
     ShaderCompilerService& compiler;
-    CString const& name;
+    // The token can outlive its OpenGLProgram on the compiler thread, so it keeps its own copy.
+    CString name;
     CString programString;
     FixedCapacityVector<std::pair<CString, uint8_t>> attributes;
     Program::ShaderSource shaderSourceCode;
@@ -286,7 +285,6 @@ void ShaderCompilerService::init() noexcept {
         }
 
         mShaderCompilerThreadCount = poolSize;
-        mCompilerThreadPriority = priority;
         mCompilerThreadPool.init(mShaderCompilerThreadCount,
                 [&platform = mDriver.mPlatform, priority] {
                     // give the thread a name
@@ -418,7 +416,7 @@ void ShaderCompilerService::compileProgram(
                         // of the linking. We don't need to check the result of the program here
                         // because it'll be done in the engine thread.
                         token->signal();
-                        token->priorityOverride.restoreDefaultPriority(mCompilerThreadPriority);
+                        token->priorityOverride.restorePriority();
                         // Updates the token's state. If the token is canceled while this function
                         // executes, this update notifies `tick` that GL resource loading is
                         // complete, allowing `tick` to proceed with resource destruction.
@@ -833,39 +831,6 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
                 process_OVR_multiview2(context, numViews, shader_src, shader_len);
             }
 
-            // Workaround for drivers (e.g. ANGLE-on-D3D11) that don't fold a spec-constant-
-            // initialized `const int CONFIG_MAX_INSTANCES = SPIRV_CROSS_CONSTANT_ID_1` into the
-            // uniform-block array size `PerRenderableData data[CONFIG_MAX_INSTANCES]`. They lay
-            // the block out with the matc-baked default (CONFIG_MAX_INSTANCES is 64 in matc),
-            // while the engine binds the runtime size (8 on web), so every instanced draw trips
-            // "uniform buffer too small" and the draw is dropped, leaving lit materials black.
-            // Rewrite the symbolic array length to the literal the engine actually binds
-            // (preserving byte count with trailing spaces) so the GLSL compiler can't get it
-            // wrong. Spec-constant-aware revival of the 2022 hack at commit fe3790cb9 (#5859),
-            // removed when spec constants were assumed portable.
-            if (context.bugs.spec_constant_array_size_not_folded) {
-                // Matches ReservedSpecializationConstants::CONFIG_MAX_INSTANCES; we can't include
-                // EngineEnums.h here (layering), same precedent as CONFIG_STEREO_EYE_COUNT above.
-                constexpr size_t CONFIG_MAX_INSTANCES_ID = 1;
-                if (specializationConstants.size() > CONFIG_MAX_INSTANCES_ID) {
-                    int32_t const maxInstances = std::get<int32_t>(
-                            specializationConstants[CONFIG_MAX_INSTANCES_ID]);
-                    constexpr std::string_view symbolic = "[CONFIG_MAX_INSTANCES]";
-                    char replacement[symbolic.size() + 1];
-                    int const n = std::snprintf(
-                            replacement, sizeof(replacement), "[%d", maxInstances);
-                    if (n > 0 && size_t(n) < symbolic.size()) {
-                        std::memset(replacement + n, ' ', symbolic.size() - n - 1);
-                        replacement[symbolic.size() - 1] = ']';
-                        std::string_view const view{ shader_src, shader_len };
-                        for (size_t p = view.find(symbolic); p != std::string_view::npos;
-                                p = view.find(symbolic, p + symbolic.size())) {
-                            std::memcpy(shader_src + p, replacement, symbolic.size());
-                        }
-                    }
-                }
-            }
-
             // add support for ARB_shading_language_packing if needed
             auto const packingFunctions = process_ARB_shading_language_packing(context);
             auto const countBitsFunctions = process_countBits(context);
@@ -1024,6 +989,10 @@ void ShaderCompilerService::cancelPendingSynchronousProgram(program_token_t cons
     }
     token->retrievedFromBlobCache = true;
     token->signal(); // notify that `token->gl.program` is ready to use
+    // The program is ready, so the callback handle must be submitted. The compilation path does
+    // this in `linkProgram`, which a cache hit skips. Must follow `signal()` so that a caller woken
+    // by the callback doesn't block in `wait()`.
+    token->trySubmittingCallback();
     return true;
 }
 
@@ -1245,18 +1214,18 @@ highp uint packHalf2x16(vec2 v) {
 highp uint packUnorm4x8(mediump vec4 v) {
     v = round(clamp(v, 0.0, 1.0) * 255.0);
     highp uint a = uint(v.x);
-    highp uint b = uint(v.y) <<  8;
-    highp uint c = uint(v.z) << 16;
-    highp uint d = uint(v.w) << 24;
-    return (a|b|c|d);
+    highp uint b = uint(v.y);
+    highp uint c = uint(v.z);
+    highp uint d = uint(v.w);
+    return (a | (b << 8u) | (c << 16u) | (d << 24u));
 }
 highp uint packSnorm4x8(mediump vec4 v) {
     v = round(clamp(v, -1.0, 1.0) * 127.0);
-    highp uint a = uint((int(v.x) & 0xff));
-    highp uint b = uint((int(v.y) & 0xff)) <<  8;
-    highp uint c = uint((int(v.z) & 0xff)) << 16;
-    highp uint d = uint((int(v.w) & 0xff)) << 24;
-    return (a|b|c|d);
+    highp uint a = uint(int(v.x) & 0xff);
+    highp uint b = uint(int(v.y) & 0xff);
+    highp uint c = uint(int(v.z) & 0xff);
+    highp uint d = uint(int(v.w) & 0xff);
+    return (a | (b << 8u) | (c << 16u) | (d << 24u));
 }
 mediump vec4 unpackUnorm4x8(highp uint v) {
     return vec4(float((v & 0x000000ffu)      ),
@@ -1265,10 +1234,10 @@ mediump vec4 unpackUnorm4x8(highp uint v) {
                 float((v & 0xff000000u) >> 24)) / 255.0;
 }
 mediump vec4 unpackSnorm4x8(highp uint v) {
-    int a = int(((v       ) & 0xffu) << 24u) >> 24 ;
-    int b = int(((v >>  8u) & 0xffu) << 24u) >> 24 ;
-    int c = int(((v >> 16u) & 0xffu) << 24u) >> 24 ;
-    int d = int(((v >> 24u) & 0xffu) << 24u) >> 24 ;
+    highp int a = int(((v       ) & 0xffu) << 24u) >> 24 ;
+    highp int b = int(((v >>  8u) & 0xffu) << 24u) >> 24 ;
+    highp int c = int(((v >> 16u) & 0xffu) << 24u) >> 24 ;
+    highp int d = int(((v >> 24u) & 0xffu) << 24u) >> 24 ;
     return clamp(vec4(float(a), float(b), float(c), float(d)) / 127.0, -1.0, 1.0);
 }
 )"sv;
@@ -1282,18 +1251,18 @@ mediump vec4 unpackSnorm4x8(highp uint v) {
 highp uint packUnorm4x8(mediump vec4 v) {
     v = round(clamp(v, 0.0, 1.0) * 255.0);
     highp uint a = uint(v.x);
-    highp uint b = uint(v.y) <<  8;
-    highp uint c = uint(v.z) << 16;
-    highp uint d = uint(v.w) << 24;
-    return (a|b|c|d);
+    highp uint b = uint(v.y);
+    highp uint c = uint(v.z);
+    highp uint d = uint(v.w);
+    return (a | (b << 8u) | (c << 16u) | (d << 24u));
 }
 highp uint packSnorm4x8(mediump vec4 v) {
     v = round(clamp(v, -1.0, 1.0) * 127.0);
-    highp uint a = uint((int(v.x) & 0xff));
-    highp uint b = uint((int(v.y) & 0xff)) <<  8;
-    highp uint c = uint((int(v.z) & 0xff)) << 16;
-    highp uint d = uint((int(v.w) & 0xff)) << 24;
-    return (a|b|c|d);
+    highp uint a = uint(int(v.x) & 0xff);
+    highp uint b = uint(int(v.y) & 0xff);
+    highp uint c = uint(int(v.z) & 0xff);
+    highp uint d = uint(int(v.w) & 0xff);
+    return (a | (b << 8u) | (c << 16u) | (d << 24u));
 }
 mediump vec4 unpackUnorm4x8(highp uint v) {
     return vec4(float((v & 0x000000ffu)      ),
@@ -1302,10 +1271,10 @@ mediump vec4 unpackUnorm4x8(highp uint v) {
                 float((v & 0xff000000u) >> 24)) / 255.0;
 }
 mediump vec4 unpackSnorm4x8(highp uint v) {
-    int a = int(((v       ) & 0xffu) << 24u) >> 24 ;
-    int b = int(((v >>  8u) & 0xffu) << 24u) >> 24 ;
-    int c = int(((v >> 16u) & 0xffu) << 24u) >> 24 ;
-    int d = int(((v >> 24u) & 0xffu) << 24u) >> 24 ;
+    highp int a = int(((v       ) & 0xffu) << 24u) >> 24 ;
+    highp int b = int(((v >>  8u) & 0xffu) << 24u) >> 24 ;
+    highp int c = int(((v >> 16u) & 0xffu) << 24u) >> 24 ;
+    highp int d = int(((v >> 24u) & 0xffu) << 24u) >> 24 ;
     return clamp(vec4(float(a), float(b), float(c), float(d)) / 127.0, -1.0, 1.0);
 }
 )"sv;

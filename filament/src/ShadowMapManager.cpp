@@ -17,6 +17,7 @@
 #include "ShadowMapManager.h"
 
 #include "AtlasAllocator.h"
+#include "Culler.h"
 #include "RenderPass.h"
 #include "ShadowMap.h"
 
@@ -45,6 +46,7 @@
 #include <backend/DriverEnums.h>
 #include <backend/PipelineState.h>
 
+#include <utils/algorithm.h>
 #include <utils/BitmaskEnum.h>
 #include <utils/compiler.h>
 #include <utils/debug.h>
@@ -143,11 +145,12 @@ void ShadowMapManager::terminate(FEngine& engine) {
 }
 
 bool ShadowMapManager::isDepthClampEnabled(FEngine const& engine,
-        FView const& view, ShadowMap const& shadowMap) const noexcept {
+        FView const& view, ShadowMap const& shadowMap,
+        bool const isDepthClampSupported) noexcept {
     return (shadowMap.getShadowLightType() == ShadowLightType::DIRECTIONAL) &&
             !view.hasVSM() &&
             !view.hasPCSS() &&
-            mIsDepthClampSupported &&
+            isDepthClampSupported &&
             engine.debug.shadowmap.depth_clamp;
 }
 
@@ -160,7 +163,10 @@ void ShadowMapManager::updateShadowUbo(FEngine const& engine, FView const& view,
     auto const li = lcm.getInstance(shadowMap.getLightEntity());
 
     float const effectiveBulbRadius = lcm.getEffectiveBulbRadius(li);
-    float2 const normalBias = options.normalBias * shaderParameters.texelSizeAtOneMeterWs;
+    float const wsTexelSizeAtOneMeter = std::max(
+            shaderParameters.texelSizeAtOneMeterWs.x,
+            shaderParameters.texelSizeAtOneMeterWs.y);
+    float const normalBias = options.normalBias * wsTexelSizeAtOneMeter;
     float const bulbRadius = (mSoftShadowOptions.penumbraScale * options.penumbraScale) * effectiveBulbRadius;
 
     const float cw = computeDynamicVsmExponent(
@@ -231,7 +237,7 @@ void ShadowMapManager::updateShadowUbo(FEngine const& engine, FView const& view,
                 options.maxPenumbraRatio : mSoftShadowOptions.maxPenumbraRatio;
         const float penumbraRatioScale =
                 options.penumbraRatioScale * mSoftShadowOptions.penumbraRatioScale;
-        s.shadows[shadowIndex].normalBias = float2{0.0f};
+        s.shadows[shadowIndex].normalBias = 0.0f;
         s.shadows[shadowIndex].maxPenumbraRatio_penumbraRatioScale = packHalf2x16(
                 { resolvedMaxPenumbraRatio, penumbraRatioScale });
     } else {
@@ -441,9 +447,9 @@ FrameGraphId<FrameGraphTexture> ShadowMapManager::render(FEngine& engine, FrameG
                 if (mFeatureShadowAllocator) {
                     // sort shadow passes by layer so that we can update all the shadow maps of
                     // a layer in one render pass.
-                    std::sort(passList.begin(), passList.end(), [](
+                    utils::smallArraySort(passList.begin(), passList.end(), [](
                             PrepareShadowPassData::ShadowPass const& lhs,
-                            PrepareShadowPassData::ShadowPass const& rhs) {
+                            PrepareShadowPassData::ShadowPass const& rhs) noexcept {
                         return lhs.shadowMap->getLayer() < rhs.shadowMap->getLayer();
                     });
                 }
@@ -452,16 +458,19 @@ FrameGraphId<FrameGraphTexture> ShadowMapManager::render(FEngine& engine, FrameG
                 // "read" from one of its resource (only writes), so the FrameGraph culls it.
                 builder.sideEffect();
             },
+            // FIXME: 'this' (for mShadowUb) and 'renderableData' are non-const, preventing
+            // multithreading in the future.
             [=, this,
+                    isDepthClampSupported = mIsDepthClampSupported,
                     passBuilder = passBuilder,
+                    &renderableData = view.getRenderableData(),
                     &engine = static_cast<FEngine const &>(engine),
                     &view = static_cast<FView const&>(view)]
                     (FrameGraphResources const&, auto const& data, DriverApi& driver) mutable {
 
                 // Note: we could almost parallel_for the loop below, the problem currently is
-                // that updatePrimitivesLod() updates temporary global state.
-                // prepareSpotShadowMap() also update the visibility of renderable. These two
-                // pieces of state are needed only until shadowMap.render() returns.
+                // that culling below updates the visibility state of renderables in renderableData.
+                // This state is needed only until passBuilder.build() returns.
                 // Conceptually, we could store this out-of-band.
 
                 // Generate a RenderPass for each shadow map
@@ -487,14 +496,14 @@ FrameGraphId<FrameGraphTexture> ShadowMapManager::render(FEngine& engine, FrameG
                         case ShadowLightType::SPOT:
                             if (shadowMap.hasVisibleShadows()) {
                                 ShadowMapManager::cullSpotShadowMap(shadowMap, engine, view,
-                                        view.getRenderableData(), entry.range,
+                                        renderableData, entry.range,
                                         view.getLightData());
                             }
                             break;
                         case ShadowLightType::POINT:
                             if (shadowMap.hasVisibleShadows()) {
                                 ShadowMapManager::cullPointShadowMap(shadowMap, view,
-                                        view.getRenderableData(), entry.range,
+                                        renderableData, entry.range,
                                         view.getLightData());
                             }
                             break;
@@ -514,14 +523,12 @@ FrameGraphId<FrameGraphTexture> ShadowMapManager::render(FEngine& engine, FrameG
                             getMaxMomentEVSM(vsmShadowOptions));
                     shadowMap.commit(transaction, engine, driver);
 
-                    // updatePrimitivesLod must be run before RenderPass::appendCommands.
-                    FView::updatePrimitivesLod(view.getRenderableData(), engine, cameraInfo, entry.range);
 
                     // generate and sort the commands for rendering the shadow map
 
                     RenderPass::RenderFlags renderPassFlags{};
 
-                    if (isDepthClampEnabled(engine, view, shadowMap)) {
+                    if (isDepthClampEnabled(engine, view, shadowMap, isDepthClampSupported)) {
                         renderPassFlags |= RenderPass::HAS_DEPTH_CLAMP;
                     }
 
@@ -680,15 +687,15 @@ FrameGraphId<FrameGraphTexture> ShadowMapManager::render(FEngine& engine, FrameG
         // or indirectly via anisotropic filtering.
         // So generate the mipmaps for each layer
         if (UTILS_UNLIKELY(textureRequirements.levels > 1)) {
-            for (size_t level = 0; level < textureRequirements.levels - 1; level++) {
-                // TODO: we could take a list of scissor maybe
-                if (view.hasPCSS()) {
-                    // for PCSS we do a higher quality gaussian mipmap generation
-                    gaussianMipmapPass(engine, fg, prepareShadowPass->shadows, layer, level, textureRequirements.clearColor);
-                } else {
-                    // for EVSM, a regular mipmap is enough
-                    vsmMipmapPass(engine, fg, prepareShadowPass->shadows, layer, level, textureRequirements.clearColor);
-                }
+            // TODO: we could take a list of scissor maybe
+            if (view.hasPCSS()) {
+                // for PCSS we do a higher quality gaussian mipmap generation
+                gaussianMipmapPass(engine, fg, prepareShadowPass->shadows,
+                        layer, textureRequirements.levels, textureRequirements.clearColor);
+            } else {
+                // for EVSM, a regular mipmap is enough
+                vsmMipmapPass(engine, fg, prepareShadowPass->shadows,
+                        layer, textureRequirements.levels, textureRequirements.clearColor);
             }
         }
 
@@ -808,8 +815,12 @@ FrameGraphId<FrameGraphTexture> ShadowMapManager::gaussianBlurSeparatedPass(
 FrameGraphId<FrameGraphTexture> ShadowMapManager::vsmMipmapPass(
         FEngine& engine,
         FrameGraph& fg,
-        FrameGraphId<FrameGraphTexture> const input, uint8_t layer, size_t const level,
-        float4 clearColor) noexcept {
+        FrameGraphId<FrameGraphTexture> const input, uint8_t const layer, size_t const levelCount,
+        float4 const clearColor) noexcept {
+
+    if (UTILS_UNLIKELY(levelCount <= 1)) {
+        return input;
+    }
 
     struct VsmMipData {
         FrameGraphId<FrameGraphTexture> in;
@@ -817,26 +828,27 @@ FrameGraphId<FrameGraphTexture> ShadowMapManager::vsmMipmapPass(
 
     auto const& depthMipmapPass = fg.addPass<VsmMipData>("EVSM Mipmap Pass",
             [&](FrameGraph::Builder& builder, auto& data) {
+                builder.reserveRenderTargets(levelCount - 1);
                 data.in = builder.sample(input);
-                auto out = builder.createSubresource(data.in, "EVSM Mipmap level", {
-                        .level = uint8_t(level + 1), .layer = layer });
-                out = builder.write(out, FrameGraphTexture::Usage::COLOR_ATTACHMENT);
-                builder.declareRenderPass(builder.getName(input), {
-                    .attachments = { .color = { out }},
-                    .clearColor = clearColor,
-                    .clearFlags = TargetBufferFlags::COLOR
-                });
+                for (size_t level = 0; level < levelCount - 1; ++level) {
+                    auto out = builder.createSubresource(data.in, "EVSM Mipmap level", {
+                            .level = uint8_t(level + 1), .layer = layer });
+                    out = builder.write(out, FrameGraphTexture::Usage::COLOR_ATTACHMENT);
+                    builder.declareRenderPass(builder.getName(input), {
+                        .attachments = { .color = { out }},
+                        .clearColor = clearColor,
+                        .clearFlags = TargetBufferFlags::COLOR
+                    });
+                }
             },
             [=, &engine](FrameGraphResources const& resources,
                     auto const& data, DriverApi& driver) {
 
-                auto in = driver.createTextureView(resources.getTexture(data.in), level, 1);
-                auto [target, params] = resources.getRenderPassInfo();
-
                 auto const& inDesc = resources.getDescriptor(data.in);
-                auto width = inDesc.width;
+                auto const width = inDesc.width;
                 assert_invariant(width == inDesc.height);
-                uint32_t const dim = std::max(1u, width >> (level + 1));
+
+                auto const hwIn = resources.getTexture(data.in);
 
                 auto const& ppm = engine.getPostProcessManager();
                 ppm.bindPostProcessDescriptorSet(driver);
@@ -845,28 +857,36 @@ FrameGraphId<FrameGraphTexture> ShadowMapManager::vsmMipmapPass(
                 auto& material = ppm.getPostProcessMaterial("vsmMipmap");
                 FMaterial const* const ma = material.getMaterial(engine);
                 auto const mi = ppm.getMaterialInstance(driver, ma);
-
                 auto const pipeline = ppm.getPipelineState(mi);
-                backend::Viewport const scissor = { 0, 0, dim, dim };
 
-                mi->setParameter("color", in, SamplerParams{
-                        .filterMag = SamplerMagFilter::NEAREST,
-                        .filterMin = SamplerMinFilter::NEAREST_MIPMAP_NEAREST
-                });
+                // Invariant uniform across all mip levels
                 mi->setParameter("layer", uint32_t(layer));
-                mi->commit(driver, engine.getUboManager());
 
+                for (size_t level = 0; level < levelCount - 1; ++level) {
+                    auto in = driver.createTextureView(hwIn, level, 1);
+                    auto [target, params] = resources.getRenderPassInfo(level);
 
-                // Do all the horizontal or vertical blur passes for this layer at once
-                driver.beginRenderPass(target, params);
-                {
-                    mi->use(driver);
-                    driver.scissor(scissor);
-                    driver.draw(pipeline, engine.getFullScreenRenderPrimitive(), 0, 3, 1);
+                    uint32_t const dim = std::max(1u, width >> (level + 1));
+                    backend::Viewport const scissor = { 0, 0, dim, dim };
+
+                    mi->setParameter("color", in, SamplerParams{
+                            .filterMag = SamplerMagFilter::NEAREST,
+                            .filterMin = SamplerMinFilter::NEAREST_MIPMAP_NEAREST
+                    });
+                    mi->commit(driver, engine.getUboManager());
+
+                    driver.beginRenderPass(target, params);
+                    {
+                        mi->use(driver);
+                        driver.scissor(scissor);
+                        driver.draw(pipeline, engine.getFullScreenRenderPrimitive(), 0, 3, 1);
+                    }
+                    driver.endRenderPass();
+
+                    DescriptorSet::unbind(driver, DescriptorSetBindingPoints::PER_MATERIAL);
+                    driver.destroyTexture(in);
                 }
-                driver.endRenderPass();
 
-                driver.destroyTexture(in); // `in` is just a view on `data.in`
                 ppm.unbindAllDescriptorSets(driver);
             });
 
@@ -876,8 +896,12 @@ FrameGraphId<FrameGraphTexture> ShadowMapManager::vsmMipmapPass(
 FrameGraphId<FrameGraphTexture> ShadowMapManager::gaussianMipmapPass(
         FEngine& engine,
         FrameGraph& fg,
-        FrameGraphId<FrameGraphTexture> const input, uint8_t layer, size_t const level,
-        float4 clearColor) noexcept {
+        FrameGraphId<FrameGraphTexture> const input, uint8_t const layer, size_t const levelCount,
+        float4 const clearColor) noexcept {
+
+    if (UTILS_UNLIKELY(levelCount <= 1)) {
+        return input;
+    }
 
     struct VsmMipData {
         FrameGraphId<FrameGraphTexture> in;
@@ -885,26 +909,27 @@ FrameGraphId<FrameGraphTexture> ShadowMapManager::gaussianMipmapPass(
 
     auto const& depthMipmapPass = fg.addPass<VsmMipData>("EVSM Gaussian Mipmap Pass",
             [&](FrameGraph::Builder& builder, auto& data) {
+                builder.reserveRenderTargets(levelCount - 1);
                 data.in = builder.sample(input);
-                auto out = builder.createSubresource(data.in, "EVSM Mipmap level", {
-                        .level = uint8_t(level + 1), .layer = layer });
-                out = builder.write(out, FrameGraphTexture::Usage::COLOR_ATTACHMENT);
-                builder.declareRenderPass(builder.getName(input), {
-                    .attachments = { .color = { out }},
-                    .clearColor = clearColor,
-                    .clearFlags = TargetBufferFlags::COLOR
-                });
+                for (size_t level = 0; level < levelCount - 1; ++level) {
+                    auto out = builder.createSubresource(data.in, "EVSM Gaussian Mipmap level", {
+                            .level = uint8_t(level + 1), .layer = layer });
+                    out = builder.write(out, FrameGraphTexture::Usage::COLOR_ATTACHMENT);
+                    builder.declareRenderPass(builder.getName(input), {
+                        .attachments = { .color = { out }},
+                        .clearColor = clearColor,
+                        .clearFlags = TargetBufferFlags::COLOR
+                    });
+                }
             },
             [=, &engine](FrameGraphResources const& resources,
                     auto const& data, DriverApi& driver) {
 
-                auto in = driver.createTextureView(resources.getTexture(data.in), level, 1);
-                auto [target, params] = resources.getRenderPassInfo();
-
                 auto const& inDesc = resources.getDescriptor(data.in);
-                auto width = inDesc.width;
+                auto const width = inDesc.width;
                 assert_invariant(width == inDesc.height);
-                uint32_t const dim = std::max(1u, width >> (level + 1));
+
+                auto const hwIn = resources.getTexture(data.in);
 
                 auto const& ppm = engine.getPostProcessManager();
                 ppm.bindPostProcessDescriptorSet(driver);
@@ -912,35 +937,302 @@ FrameGraphId<FrameGraphTexture> ShadowMapManager::gaussianMipmapPass(
 
                 auto& material = ppm.getPostProcessMaterial("gaussianMipmap");
                 FMaterial const* const ma = material.getMaterial(engine);
-                auto const mi = ppm.getMaterialInstance(driver, ma);
 
-                auto const pipeline = ppm.getPipelineState(mi);
-                backend::Viewport const scissor = { 0, 0, dim, dim };
+                for (size_t level = 0; level < levelCount - 1; ++level) {
+                    auto in = driver.createTextureView(hwIn, level, 1);
+                    auto [target, params] = resources.getRenderPassInfo(level);
 
-                mi->setParameter("color", in, SamplerParams{
-                        .filterMag = SamplerMagFilter::NEAREST,
-                        .filterMin = SamplerMinFilter::NEAREST_MIPMAP_NEAREST
-                });
-                // FIXME: use real scissor
-                mi->setParameter("srcRect", int4{ 0, 0, width, width });
-                mi->setParameter("dstRect", int4{ scissor.left, scissor.bottom, scissor.width, scissor.height });
-                mi->setParameter("layer", uint32_t(layer));
-                mi->commit(driver, engine.getUboManager());
+                    uint32_t const srcDim = std::max(1u, width >> level);
+                    uint32_t const dstDim = std::max(1u, width >> (level + 1));
+                    backend::Viewport const scissor = { 0, 0, dstDim, dstDim };
 
-                // Do all the horizontal or vertical blur passes for this layer at once
-                driver.beginRenderPass(target, params);
-                {
-                    mi->use(driver);
-                    driver.scissor(scissor);
-                    driver.draw(pipeline, engine.getFullScreenRenderPrimitive(), 0, 3, 1);
+                    // Fresh MaterialInstance from the pool ensures isolated UBO allocation
+                    auto const mi = ppm.getMaterialInstance(driver, ma);
+                    auto const pipeline = ppm.getPipelineState(mi);
+
+                    mi->setParameter("color", in, SamplerParams{
+                            .filterMag = SamplerMagFilter::NEAREST,
+                            .filterMin = SamplerMinFilter::NEAREST_MIPMAP_NEAREST
+                    });
+                    // FIXME: use real scissor if atlas allocator is active
+                    mi->setParameter("srcRect", int4{ 0, 0, srcDim, srcDim });
+                    mi->setParameter("dstRect", int4{ scissor.left, scissor.bottom, scissor.width, scissor.height });
+                    mi->setParameter("layer", uint32_t(layer));
+                    mi->commit(driver, engine.getUboManager());
+
+                    driver.beginRenderPass(target, params);
+                    {
+                        mi->use(driver);
+                        driver.scissor(scissor);
+                        driver.draw(pipeline, engine.getFullScreenRenderPrimitive(), 0, 3, 1);
+                    }
+                    driver.endRenderPass();
+
+                    DescriptorSet::unbind(driver, DescriptorSetBindingPoints::PER_MATERIAL);
+                    driver.destroyTexture(in);
                 }
-                driver.endRenderPass();
 
-                driver.destroyTexture(in); // `in` is just a view on `data.in`
                 ppm.unbindAllDescriptorSets(driver);
             });
 
     return depthMipmapPass->in;
+}
+
+// Look-up table storing the number of vertices forming the camera frustum silhouette
+// for each of the 64 possible back-facing plane bitmasks.
+static const uint8_t FRUSTUM_SILHOUETTE_VERTICES_COUNT_LUT[64] = {
+    0, 4, 4, 0, 4, 6, 6, 8, 4, 6, 6, 8, 6, 6, 6, 6, 4, 6, 6, 8, 0, 8,
+    8, 0, 6, 6, 6, 6, 8, 6, 6, 4, 4, 6, 6, 8, 6, 6, 6, 6, 0, 8, 8, 0,
+    8, 6, 6, 4, 6, 6, 6, 6, 8, 6, 6, 4, 8, 6, 6, 4, 0, 4, 4, 0};
+
+// Look-up table storing the camera frustum corner vertex indices (0-7) that form
+// the silhouette loop for each of the 64 possible back-facing plane bitmasks.
+// The indices are sequential and form a closed loop of length specified by the count LUT.
+static const uint8_t FRUSTUM_SILHOUETTE_VERTICES_LUT[64][8] = {
+    {2, 2, 2, 2, 2, 2, 2, 2}, // 0
+    {5, 7, 6, 4, 2, 2, 2, 2}, // 1
+    {0, 2, 3, 1, 2, 2, 2, 2}, // 2
+    {2, 2, 2, 2, 2, 2, 2, 2}, // 3
+    {0, 4, 6, 2, 2, 2, 2, 2}, // 4
+    {0, 4, 5, 7, 6, 2, 2, 2}, // 5
+    {6, 2, 3, 1, 0, 4, 2, 2}, // 6
+    {4, 5, 7, 6, 2, 3, 1, 0}, // 7
+    {2, 6, 7, 3, 2, 2, 2, 2}, // 8
+    {2, 6, 4, 5, 7, 3, 2, 2}, // 9
+    {7, 3, 1, 0, 2, 6, 2, 2}, // 10
+    {3, 1, 0, 2, 6, 4, 5, 7}, // 11
+    {2, 0, 4, 6, 7, 3, 2, 2}, // 12
+    {2, 0, 4, 5, 7, 3, 2, 2}, // 13
+    {7, 3, 1, 0, 4, 6, 2, 2}, // 14
+    {3, 1, 0, 4, 5, 7, 2, 2}, // 15
+    {3, 7, 5, 1, 2, 2, 2, 2}, // 16
+    {3, 7, 6, 4, 5, 1, 2, 2}, // 17
+    {5, 1, 0, 2, 3, 7, 2, 2}, // 18
+    {1, 0, 2, 3, 7, 6, 4, 5}, // 19
+    {2, 2, 2, 2, 2, 2, 2, 2}, // 20
+    {3, 7, 6, 2, 0, 4, 5, 1}, // 21
+    {5, 1, 0, 4, 6, 2, 3, 7}, // 22
+    {2, 2, 2, 2, 2, 2, 2, 2}, // 23
+    {3, 2, 6, 7, 5, 1, 2, 2}, // 24
+    {3, 2, 6, 4, 5, 1, 2, 2}, // 25
+    {5, 1, 0, 2, 6, 7, 2, 2}, // 26
+    {1, 0, 2, 6, 4, 5, 2, 2}, // 27
+    {3, 2, 0, 4, 6, 7, 5, 1}, // 28
+    {3, 2, 0, 4, 5, 1, 2, 2}, // 29
+    {5, 1, 0, 4, 6, 7, 2, 2}, // 30
+    {1, 0, 4, 5, 2, 2, 2, 2}, // 31
+    {1, 5, 4, 0, 2, 2, 2, 2}, // 32
+    {1, 5, 7, 6, 4, 0, 2, 2}, // 33
+    {4, 0, 2, 3, 1, 5, 2, 2}, // 34
+    {5, 7, 6, 4, 0, 2, 3, 1}, // 35
+    {1, 5, 4, 6, 2, 0, 2, 2}, // 36
+    {1, 5, 7, 6, 2, 0, 2, 2}, // 37
+    {4, 6, 2, 3, 1, 5, 2, 2}, // 38
+    {5, 7, 6, 2, 3, 1, 2, 2}, // 39
+    {2, 2, 2, 2, 2, 2, 2, 2}, // 40
+    {1, 5, 7, 3, 2, 6, 4, 0}, // 41
+    {4, 0, 2, 6, 7, 3, 1, 5}, // 42
+    {2, 2, 2, 2, 2, 2, 2, 2}, // 43
+    {1, 5, 4, 6, 7, 3, 2, 0}, // 44
+    {1, 5, 7, 3, 2, 0, 2, 2}, // 45
+    {4, 6, 7, 3, 1, 5, 2, 2}, // 46
+    {5, 7, 3, 1, 2, 2, 2, 2}, // 47
+    {1, 3, 7, 5, 4, 0, 2, 2}, // 48
+    {1, 3, 7, 6, 4, 0, 2, 2}, // 49
+    {4, 0, 2, 3, 7, 5, 2, 2}, // 50
+    {0, 2, 3, 7, 6, 4, 2, 2}, // 51
+    {1, 3, 7, 5, 4, 6, 2, 0}, // 52
+    {1, 3, 7, 6, 2, 0, 2, 2}, // 53
+    {4, 6, 2, 3, 7, 5, 2, 2}, // 54
+    {7, 6, 2, 3, 2, 2, 2, 2}, // 55
+    {1, 3, 2, 6, 7, 5, 4, 0}, // 56
+    {1, 3, 2, 6, 4, 0, 2, 2}, // 57
+    {4, 0, 2, 6, 7, 5, 2, 2}, // 58
+    {0, 2, 6, 4, 2, 2, 2, 2}, // 59
+    {2, 2, 2, 2, 2, 2, 2, 2}, // 60
+    {1, 3, 2, 0, 2, 2, 2, 2}, // 61
+    {4, 6, 7, 5, 2, 2, 2, 2}, // 62
+    {2, 2, 2, 2, 2, 2, 2, 2}  // 63
+};
+
+using FrustumCorners = std::array<float3, 8>;
+
+static FrustumCorners computeFrustumCorners(mat4f const& projectionInverse) noexcept {
+    FrustumCorners out;
+    float const near = -1.0f;
+    float const far  =  1.0f;
+
+    std::array<float3, 8> csViewFrustumCorners = {{
+            { -1, -1, far  },
+            {  1, -1, far  },
+            { -1,  1, far  },
+            {  1,  1, far  },
+            { -1, -1, near },
+            {  1, -1, near },
+            { -1,  1, near },
+            {  1,  1, near },
+    }};
+
+    for (size_t i = 0; i < 8; i++) {
+        out[i] = mat4f::project(projectionInverse, csViewFrustumCorners[i]);
+    }
+    return out;
+}
+
+using SilhouettePlanes = ShadowMapManager::SilhouettePlanes;
+
+// Reference:
+// https://github.com/godotengine/godot/pull/82584/changes#diff-8babe54c0b184d1c71d515dc1a35aedcb772169ef06ade4fe5d7f162086aaa2a
+SilhouettePlanes ShadowMapManager::findSilhouette(mat4f const& pv, float3 const& lightDir,
+        float const wsOneTexel) noexcept {
+    // 1. Initialize the culling planes list and camera frustum planes/corners.
+    SilhouettePlanes cullingPlanes;
+    size_t planeCount = 0;
+    
+    Frustum cameraFrustum(pv);
+    FrustumCorners frustumCorners = computeFrustumCorners(inverse(pv));
+
+    // 2. Build a 6-bit mask of which camera frustum planes are facing away from
+    // the light.
+    uint32_t mask = 0;
+
+    auto isBackFacing = [&](Frustum::Plane plane) {
+        float4 p = cameraFrustum.getNormalizedPlane(plane);
+        return dot(p.xyz, lightDir) > 0.0f;
+    };
+
+    constexpr Frustum::Plane maskToPlane[6] = { Frustum::Plane::NEAR, Frustum::Plane::FAR,
+        Frustum::Plane::LEFT, Frustum::Plane::TOP, Frustum::Plane::RIGHT, Frustum::Plane::BOTTOM };
+
+    mask |= isBackFacing(Frustum::Plane::NEAR)   << 0;
+    mask |= isBackFacing(Frustum::Plane::FAR)    << 1;
+    mask |= isBackFacing(Frustum::Plane::LEFT)   << 2;
+    mask |= isBackFacing(Frustum::Plane::TOP)    << 3;
+    mask |= isBackFacing(Frustum::Plane::RIGHT)  << 4;
+    mask |= isBackFacing(Frustum::Plane::BOTTOM) << 5;
+
+    // Appends the back-facing frustum planes to close the back of the culling volume, then pads the
+    // list to a full plane set. Culler requires exactly TIGHTER_CULLING_PLANE_COUNT planes.
+    auto const closeCullingVolume = [&]() {
+        for (size_t i = 0; i < 6; i++) {
+        if ((mask & (1u << i)) && planeCount < cullingPlanes.size()) {
+          float4 p = cameraFrustum.getNormalizedPlane(maskToPlane[i]);
+          p.w -= wsOneTexel;
+          cullingPlanes[planeCount++] = p;
+        }
+      }
+      while (planeCount < cullingPlanes.size()) {
+        cullingPlanes[planeCount++] =
+            float4(0.0f, 0.0f, 0.0f, std::numeric_limits<float>::lowest());
+      }
+    };
+
+    uint8_t vertexCount = FRUSTUM_SILHOUETTE_VERTICES_COUNT_LUT[mask];
+    const uint8_t *entries = FRUSTUM_SILHOUETTE_VERTICES_LUT[mask];
+
+    // This case will never happen for directional light, but we leave it here
+    // for future extension.
+    if (UTILS_VERY_UNLIKELY(vertexCount == 0)) {
+        closeCullingVolume();
+        return cullingPlanes;
+    }
+
+    // 3. Construct edge planes by extruding silhouette edges along the light direction.
+    // An edge (nearly) parallel to the light direction doesn't define a plane: the cross product
+    // vanishes and normalizing it yields either NaNs, which the culler treats as "outside" and
+    // would cull every caster, or a plane with an arbitrary orientation that can cut through
+    // the frustum. Skipping such an edge only enlarges the volume, so culling stays conservative.
+    constexpr float MIN_EDGE_LIGHT_SIN2 = 1e-6f; // sin(angle) ~ 1e-3
+    auto const addEdgePlane = [&](uint8_t const index1, uint8_t const index2) {
+        float3 const v1 = frustumCorners[index1];
+        float3 const v2 = frustumCorners[index2];
+        float3 const edge = v2 - v1;
+        float3 const c = cross(edge, lightDir);
+        float const c2 = dot(c, c);
+        // |edge x lightDir|^2 = |edge|^2 |lightDir|^2 sin^2(angle). Written so NaNs are rejected.
+        float const minC2 = MIN_EDGE_LIGHT_SIN2 * dot(edge, edge) * dot(lightDir, lightDir);
+        if (UTILS_UNLIKELY(!(c2 > minC2))) {
+            return;
+        }
+        float3 const n = c / std::sqrt(c2);
+        float const d = -dot(n, v1);
+        // We always push the planes one texel away to avoid edge shadow clipping artifacts.
+        cullingPlanes[planeCount++] = float4(n, d - wsOneTexel);
+    };
+
+    assert_invariant(vertexCount <= cullingPlanes.size());
+    for (size_t i = 0; i < vertexCount - 1; i++) {
+        addEdgePlane(entries[i], entries[i + 1]);
+    }
+    // Finally, we close the loop.
+    addEdgePlane(entries[vertexCount - 1], entries[0]);
+
+    // 4. Close the back of the volume and pad the list out.
+    closeCullingVolume();
+
+#ifndef NDEBUG
+    // The volume contains the camera frustum, so its centroid must be inside every plane. This
+    // catches a wrong winding in the silhouette look-up table or a handedness mismatch.
+    float3 centroid{};
+    for (float3 const& corner : frustumCorners) {
+        centroid += corner;
+    }
+    centroid /= float(frustumCorners.size());
+    for (float4 const& plane : cullingPlanes) {
+        assert_invariant(dot(plane.xyz, centroid) + plane.w <= 0.0f);
+    }
+#endif
+
+    return cullingPlanes;
+}
+
+void ShadowMapManager::cullDirectionalShadowCasters(FView const& view,
+        FScene::RenderableSoa& renderableData, CameraInfo const& cameraInfo,
+        float3 const& direction, float const wsOneTexel) noexcept {
+    if (!view.isTighterShadowCasterCullingEnabled()) {
+        return;
+    }
+
+    size_t const count = renderableData.size();
+    if (UTILS_UNLIKELY(count == 0)) {
+        return;
+    }
+
+    // Build the viewer frustum silhouette culling volume.
+    mat4f const pv = cameraInfo.cullingProjection * cameraInfo.view;
+    SilhouettePlanes cullingPlanes = findSilhouette(pv, direction, wsOneTexel);
+
+    Culler::result_type *visibleMasks =
+        renderableData.data<FScene::VISIBLE_MASK>();
+
+    // Culler rounds the count up and writes that many results, so the scratch
+    // buffer has to match.
+    size_t const roundedCount = Culler::round(count);
+    mTighterCullingBuffer.reserve(roundedCount);
+    mTighterCullingBuffer.resize(roundedCount);
+
+    float const *cx = renderableData.data<FScene::WORLD_AABB_CENTER_X>();
+    float const *cy = renderableData.data<FScene::WORLD_AABB_CENTER_Y>();
+    float const *cz = renderableData.data<FScene::WORLD_AABB_CENTER_Z>();
+    float const *ex = renderableData.data<FScene::WORLD_AABB_EXTENT_X>();
+    float const *ey = renderableData.data<FScene::WORLD_AABB_EXTENT_Y>();
+    float const *ez = renderableData.data<FScene::WORLD_AABB_EXTENT_Z>();
+    Culler::intersects(mTighterCullingBuffer.data(), cullingPlanes.data(), cx, cy, cz, ex, ey, ez,
+            count, 0);
+
+    Culler::result_type const* UTILS_RESTRICT newResults = mTighterCullingBuffer.data();
+    size_t const bit = VISIBLE_DIR_SHADOW_RENDERABLE_BIT;
+
+#if defined(__clang__)
+#pragma clang loop vectorize(enable)
+#endif
+    for (size_t i = 0; i < count; i++) {
+        Culler::result_type const isInsideSilhouette = newResults[i] & 1u;
+        Culler::result_type const wasVisible = (visibleMasks[i] >> bit) & 1u;
+        Culler::result_type const isVisible = isInsideSilhouette & wasVisible;
+        visibleMasks[i] &= ~Culler::result_type(1u << bit);
+        visibleMasks[i] |= Culler::result_type(isVisible << bit);
+    }
 }
 
 ShadowMapManager::ShadowTechnique ShadowMapManager::updateCascadeShadowMaps(FEngine& engine,
@@ -990,7 +1282,7 @@ ShadowMapManager::ShadowTechnique ShadowMapManager::updateCascadeShadowMaps(FEng
 
         // we always do culling without depth clamp, because objects behind the camera
         // must be rendered regardless
-        shadowMap.updateDirectional(engine,
+        auto shaderParameters = shadowMap.updateDirectional(engine,
                 lightData, 0, cameraInfo, shadowMapInfo, sceneInfo, false);
 
         hasVisibleShadows = shadowMap.hasVisibleShadows();
@@ -999,6 +1291,11 @@ ShadowMapManager::ShadowTechnique ShadowMapManager::updateCascadeShadowMaps(FEng
             Frustum const& frustum = shadowMap.getCamera().getCullingFrustum();
             FView::cullRenderables(engine.getJobSystem(), renderableData, frustum,
                     VISIBLE_DIR_SHADOW_RENDERABLE_BIT);
+
+            float const wsOneTexel = std::max(shaderParameters.texelSizeAtOneMeterWs.x,
+                    shaderParameters.texelSizeAtOneMeterWs.y);
+
+            cullDirectionalShadowCasters(view, renderableData, cameraInfo, direction, wsOneTexel);
         }
     }
 
@@ -1042,7 +1339,8 @@ ShadowMapManager::ShadowTechnique ShadowMapManager::updateCascadeShadowMaps(FEng
             cameraInfo.zf = -nearFarPlanes[i + 1];
             updateNearFarPlanes(&cameraInfo.cullingProjection, cameraInfo.zn, cameraInfo.zf);
 
-            bool const useDepthClamp = isDepthClampEnabled(engine, view, shadowMap);
+            bool const useDepthClamp = isDepthClampEnabled(
+                    engine, view, shadowMap, mIsDepthClampSupported);
             auto shaderParameters = shadowMap.updateDirectional(engine,
                     lightData, 0, cameraInfo, shadowMapInfo, sceneInfo,
                     useDepthClamp);
@@ -1162,14 +1460,18 @@ void ShadowMapManager::cullSpotShadowMap(ShadowMap const& shadowMap,
     const Frustum frustum(MpMv);
 
     // Cull shadow casters
-    float3 const* worldAABBCenter = renderableData.data<FScene::WORLD_AABB_CENTER>();
-    float3 const* worldAABBExtent = renderableData.data<FScene::WORLD_AABB_EXTENT>();
+    float const* cx = renderableData.data<FScene::WORLD_AABB_CENTER_X>();
+    float const* cy = renderableData.data<FScene::WORLD_AABB_CENTER_Y>();
+    float const* cz = renderableData.data<FScene::WORLD_AABB_CENTER_Z>();
+    float const* ex = renderableData.data<FScene::WORLD_AABB_EXTENT_X>();
+    float const* ey = renderableData.data<FScene::WORLD_AABB_EXTENT_Y>();
+    float const* ez = renderableData.data<FScene::WORLD_AABB_EXTENT_Z>();
     FScene::VisibleMaskType* visibleArray = renderableData.data<FScene::VISIBLE_MASK>();
     Culler::intersects(
             visibleArray + range.first,
             frustum,
-            worldAABBCenter + range.first,
-            worldAABBExtent + range.first,
+            cx + range.first, cy + range.first, cz + range.first,
+            ex + range.first, ey + range.first, ez + range.first,
             range.size(),
             VISIBLE_DYN_SHADOW_RENDERABLE_BIT);
 
@@ -1231,14 +1533,18 @@ void ShadowMapManager::cullPointShadowMap(ShadowMap const& shadowMap, FView cons
     Frustum const frustum{ highPrecisionMultiply(Mp, Mv) };
 
     // Cull shadow casters
-    float3 const* worldAABBCenter = renderableData.data<FScene::WORLD_AABB_CENTER>();
-    float3 const* worldAABBExtent = renderableData.data<FScene::WORLD_AABB_EXTENT>();
+    float const* cx = renderableData.data<FScene::WORLD_AABB_CENTER_X>();
+    float const* cy = renderableData.data<FScene::WORLD_AABB_CENTER_Y>();
+    float const* cz = renderableData.data<FScene::WORLD_AABB_CENTER_Z>();
+    float const* ex = renderableData.data<FScene::WORLD_AABB_EXTENT_X>();
+    float const* ey = renderableData.data<FScene::WORLD_AABB_EXTENT_Y>();
+    float const* ez = renderableData.data<FScene::WORLD_AABB_EXTENT_Z>();
     FScene::VisibleMaskType* visibleArray = renderableData.data<FScene::VISIBLE_MASK>();
     Culler::intersects(
             visibleArray + range.first,
             frustum,
-            worldAABBCenter + range.first,
-            worldAABBExtent + range.first,
+            cx + range.first, cy + range.first, cz + range.first,
+            ex + range.first, ey + range.first, ez + range.first,
             range.size(),
             VISIBLE_DYN_SHADOW_RENDERABLE_BIT);
 

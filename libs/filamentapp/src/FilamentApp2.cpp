@@ -14,37 +14,30 @@
  * limitations under the License.
  */
 
-#include <filamentapp/FilamentApp2.h>
-
-#include <filamentapp/Config.h>
-
-#include "PlatformHelper.h"
-
-
-#if defined(FILAMENTAPP_HAS_WEB_UI)
-#include "display_managers/HtmlDisplayManager.h"
-#endif // defined(FILAMENTAPP_HAS_WEB_UI)
-
-#include <filamentapp/DisplayManager.h>
-
-#ifdef FILAMENTAPP_HAS_SDL
-#include "display_managers/SDLDisplayManager.h"
-#endif // defined(FILAMENTAPP_HAS_SDL)
-
 #if defined(WIN32)
 #include <utils/unwindows.h>
 #endif
 
-#include <iostream>
-
 #include "FilamentAppGui.h"
+#include "PlatformHelper.h"
 
-#include <utils/EntityManager.h>
-#include <utils/Logger.h>
-#include <utils/Panic.h>
-#include <utils/Path.h>
+#include "generated/resources/filamentapp.h"
+
+#include <imageio-lite/ImageEncoder.h>
+
+#include <image/ColorTransform.h>
+#include <image/LinearImage.h>
+
+#include <filamentapp/Config.h>
+#include <filamentapp/DesktopAssetLoader.h>
+#include <filamentapp/DesktopAssetWriter.h>
+#include <filamentapp/DisplayManager.h>
+#include <filamentapp/FilamentApp2.h>
 
 #include <filament/Camera.h>
+#ifndef NDEBUG
+#include <filament/DebugRegistry.h>
+#endif
 #include <filament/Material.h>
 #include <filament/MaterialInstance.h>
 #include <filament/RenderableManager.h>
@@ -54,32 +47,32 @@
 #include <filament/SwapChain.h>
 #include <filament/View.h>
 
+#include <backend/PixelBufferDescriptor.h>
 #include <backend/Platform.h>
-
-#ifndef NDEBUG
-#include <filament/DebugRegistry.h>
-#endif
-
 #if defined(FILAMENT_DRIVER_SUPPORTS_VULKAN)
 #include <backend/platforms/VulkanPlatform.h>
 #endif
 
+#include <utils/debug.h>
+#include <utils/EntityManager.h>
+#include <utils/Logger.h>
+#include <utils/Panic.h>
+#include <utils/Path.h>
 
 #include <stb_image.h>
 
 #include <algorithm>
 #include <cstdlib>
-#include <memory>
-#include <thread>
-#include <vector>
-
 #ifdef __EXCEPTIONS
 #include <exception>
 #endif
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <vector>
 
 #include <stdint.h>
-
-#include "generated/resources/filamentapp.h"
 
 using namespace filament;
 
@@ -93,27 +86,35 @@ using namespace filament::backend;
 }
 
 std::unique_ptr<FilamentApp2> FilamentApp2::Builder::build() {
+    FILAMENT_CHECK_PRECONDITION(this->mDisplayManager) << "Must provide a DisplayManager";
     return std::unique_ptr<FilamentApp2>(new FilamentApp2(*this));
 }
 
 FilamentApp2::FilamentApp2(const Builder& builder)
-        : mWindowWidth(builder.mWidth),
-          mWindowHeight(builder.mHeight),
+        : mWindowTitle(builder.mTitle),
+          mInitialWindowWidth(builder.mWidth),
+          mInitialWindowHeight(builder.mHeight),
           mIblDirectory(builder.mIblDirectory),
           mDirtPath(builder.mDirt),
-          mScale(builder.mScale),
           mBackend(builder.mBackend),
           mFeatureLevel(builder.mFeatureLevel),
           mCameraMode(builder.mCameraMode),
+          mCameraHomeEye(builder.mCameraHomeEye),
+          mCameraHomeTarget(builder.mCameraHomeTarget),
           mResizeable(builder.mResizeable),
-          mHeadless(builder.mHeadless),
+          mHeadless(builder.mDisplayManager->isHeadless()),
           mStereoscopicEyeCount(builder.mStereoscopicEyeCount),
-          mSamples(builder.mSamples),
           mVulkanGPUHint(builder.mVulkanGPUHint),
           mForcedWebGPUBackend(builder.mForcedWebGPUBackend),
-          mDisplayManagerConfig(builder.mDisplayManagerConfig),
           mAsynchronousMode(builder.mAsynchronousMode),
           mDisplayManager(builder.mDisplayManager),
+          mDefaultAssetLoader(builder.mAssetLoader
+                                      ? nullptr
+                                      : std::make_unique<filament::app::DesktopAssetLoader>()),
+          mAssetLoader(builder.mAssetLoader ? builder.mAssetLoader : mDefaultAssetLoader.get()),
+          mDefaultAssetWriter(
+                  builder.mAssetWriter ? nullptr : std::make_unique<DesktopAssetWriter>()),
+          mAssetWriter(builder.mAssetWriter ? builder.mAssetWriter : mDefaultAssetWriter.get()),
           mSetupCallback(builder.mSetup),
           mCleanupCallback(builder.mCleanup),
           mPreRender(builder.mPreRender),
@@ -121,38 +122,27 @@ FilamentApp2::FilamentApp2(const Builder& builder)
           mImguiCallback(builder.mImgui),
           mAnimation(builder.mAnimation),
           mResize(builder.mResize),
-          mDropHandler(builder.mDropHandler) {}
+          mDropHandler(builder.mDropHandler),
+          mSurfaceCreatedCallback(builder.mSurfaceCreatedCallback),
+          mSurfaceDestroyedCallback(builder.mSurfaceDestroyedCallback),
+          mIsSplitView(builder.mSplitView),
+          mScreenshotPath(builder.mScreenshotPath),
+          mWarmupFrames(builder.mWarmupFrames),
+          mFixedTimeStep(builder.mFixedTimeStep),
+          mWidth(builder.mWidth),
+          mHeight(builder.mHeight) {}
 
 FilamentApp2::~FilamentApp2() {
-    if (mDisplayManager) {
-        mDisplayManager->terminate();
-        delete mDisplayManager;
+    shutdown();
+}
+
+void FilamentApp2::init() {
+    if (mInitialized) {
+        return;
     }
-}
-
-void FilamentApp2::onSurfaceCreated(void* nativeWindow) {
-    // To be implemented in later PRs
-}
-
-void FilamentApp2::onSurfaceChanged(int width, int height) {
-    // To be implemented in later PRs
-}
-
-void FilamentApp2::onSurfaceDestroyed() {
-    // To be implemented in later PRs
-}
-
-void FilamentApp2::onTouchEvent(int action, float x, float y) {
-    // To be implemented in later PRs
-}
-
-View* FilamentApp2::getGuiView() const noexcept { return mAppGui ? mAppGui->getView() : nullptr; }
-
-void FilamentApp2::run() {
-
 
     // Note that we need to determine the backend in order to build custom platforms.
-    Engine::Backend backend = filament::app::resolveBackend(mBackend);
+    Engine::Backend backend = mBackend;
 
     backend::Platform* platform = nullptr;
     if (backend == Engine::Backend::VULKAN) {
@@ -185,56 +175,70 @@ void FilamentApp2::run() {
                       .config(&engineConfig)
                       .build();
 
-    assert_invariant(mEngine->getBackend() == backend);
+    mWidth = mInitialWindowWidth;
+    mHeight = mInitialWindowHeight;
 
-    // By now we have resolved to a specific backend (instead of default).
-    mBackend = backend;
+    // Write back the active feature level.
+    mFeatureLevel = mEngine->getActiveFeatureLevel();
 
-    if (!mDisplayManager) {
-        if (mDisplayManagerConfig == DisplayManager::WEB) {
-#if defined(FILAMENTAPP_HAS_WEB_UI)
-            mDisplayManager = new HtmlDisplayManager();
-#endif // defined(FILAMENTAPP_HAS_WEB_UI)
-        } else {
-#ifdef FILAMENTAPP_HAS_SDL
-            mDisplayManager = new SDLDisplayManager();
-#else  // !defined(FILAMENTAPP_HAS_SDL)
-            FILAMENT_CHECK_POSTCONDITION(false)
-                    << "SDLDisplayManager is not available on this platform";
-#endif // defined(FILAMENTAPP_HAS_SDL)
-        }
+    mRenderer = mEngine->createRenderer();
+
+    // create cameras
+    utils::EntityManager& em = utils::EntityManager::get();
+    em.create(3, mCameraEntities);
+    mCameras[0] = mMainCamera = mEngine->createCamera(mCameraEntities[0]);
+    mCameras[1] = mDebugCamera = mEngine->createCamera(mCameraEntities[1]);
+    mCameras[2] = mOrthoCamera = mEngine->createCamera(mCameraEntities[2]);
+
+    // set exposure
+    for (auto camera: mCameras) {
+        camera->setExposure(16.0f, 1 / 125.0f, 100.0f);
     }
 
+    // create views
+    mViews.emplace_back(mMainView = new CView(*mRenderer, "Main View"));
+    if (mIsSplitView) {
+        mViews.emplace_back(mDepthView = new CView(*mRenderer, "Depth View"));
+        mViews.emplace_back(mGodView = new GodView(*mRenderer, "God View"));
+        mViews.emplace_back(mOrthoView = new CView(*mRenderer, "Shadow View"));
+    }
+    mViews.emplace_back(mUiView = new CView(*mRenderer, "UI View"));
 
-    Config dummyConfig;
-    dummyConfig.title = mWindowTitle;
-    dummyConfig.width = mWindowWidth;
-    dummyConfig.height = mWindowHeight;
-    dummyConfig.iblDirectory = mIblDirectory;
-    dummyConfig.dirt = mDirtPath;
-    dummyConfig.scale = mScale;
-    dummyConfig.splitView = mIsSplitView;
-    dummyConfig.backend = mBackend;
-    dummyConfig.featureLevel = mFeatureLevel;
-    dummyConfig.cameraMode = mCameraMode;
-    dummyConfig.resizeable = mResizeable;
-    dummyConfig.headless = mHeadless;
-    dummyConfig.stereoscopicEyeCount = mStereoscopicEyeCount;
-    dummyConfig.samples = mSamples;
-    dummyConfig.vulkanGPUHint = mVulkanGPUHint;
-    dummyConfig.forcedWebGPUBackend = mForcedWebGPUBackend;
-    dummyConfig.displayManager = static_cast<Config::DisplayManager>(mDisplayManagerConfig);
-    dummyConfig.asynchronousMode = mAsynchronousMode;
+    // set-up the camera manipulators
+    auto buildManipulator = [this]() {
+        return CameraManipulator::Builder()
+                .targetPosition(mCameraHomeTarget.x, mCameraHomeTarget.y, mCameraHomeTarget.z)
+                .orbitHomePosition(mCameraHomeEye.x, mCameraHomeEye.y, mCameraHomeEye.z)
+                .flightMoveDamping(15.0)
+                .build(mCameraMode);
+    };
+    mMainCameraMan = buildManipulator();
+    mDebugCameraMan = buildManipulator();
 
-    if (!mDisplayManager->init(dummyConfig)) {
-        LOG(ERROR) << "Failed to initialize display manager" << utils::io::endl;
-        return;
+    mMainView->setCamera(mMainCamera);
+    mMainView->setCameraManipulator(mMainCameraMan);
+    if (mIsSplitView) {
+        // Depth view always uses the main camera
+        mDepthView->setCamera(mMainCamera);
+        mDepthView->setCameraManipulator(mMainCameraMan);
+
+        // The god view uses the main camera for culling, but the debug camera for viewing
+        mGodView->setCamera(mMainCamera);
+        mGodView->setGodCamera(mDebugCamera);
+        mGodView->setCameraManipulator(mDebugCameraMan);
     }
 
+    // configure the cameras
+    configureCamerasForWindow(mCameraParams);
 
-    mWindow.reset(new FilamentApp2::Window(this, mWindowTitle, mCameraParams, mWindowWidth,
-            mWindowHeight));
-    Window* window = mWindow.get();
+    // Seed the camera from the manipulator's home position. This is overwritten from the
+    // manipulator again at the top of every frame (see doFrame), so it only matters to code that
+    // inspects the camera before the first frame is drawn.
+    {
+        filament::math::float3 eye, center, up;
+        mMainCameraMan->getLookAt(&eye, &center, &up);
+        mMainCamera->lookAt(eye, center, up);
+    }
 
     mDepthMaterial =
             Material::Builder()
@@ -266,8 +270,8 @@ void FilamentApp2::run() {
 
     mScene = mEngine->createScene();
 
-    window->mMainView->getView()->setVisibleLayers(0x4, 0x4);
-    window->mMainView->getView()->setFroxelVizEnabled(true);
+    mMainView->getView()->setVisibleLayers(0x4, 0x4);
+    mMainView->getView()->setFroxelVizEnabled(true);
 
     if (mIsSplitView) {
         mScene->addEntity(mCameraCube->getSolidRenderable());
@@ -277,14 +281,14 @@ void FilamentApp2::run() {
             mScene->addEntity(cube.getWireFrameRenderable());
         }
 
-        window->mDepthView->getView()->setVisibleLayers(0x4, 0x4);
-        window->mGodView->getView()->setVisibleLayers(0x6, 0x6);
-        window->mOrthoView->getView()->setVisibleLayers(0x6, 0x6);
+        mDepthView->getView()->setVisibleLayers(0x4, 0x4);
+        mGodView->getView()->setVisibleLayers(0x6, 0x6);
+        mOrthoView->getView()->setVisibleLayers(0x6, 0x6);
 
         // only preserve the color buffer for additional views; depth and stencil can be discarded.
-        window->mDepthView->getView()->setShadowingEnabled(false);
-        window->mGodView->getView()->setShadowingEnabled(false);
-        window->mOrthoView->getView()->setShadowingEnabled(false);
+        mDepthView->getView()->setShadowingEnabled(false);
+        mGodView->getView()->setShadowingEnabled(false);
+        mOrthoView->getView()->setShadowingEnabled(false);
     }
 
     // froxel debug grid always added (but hidden)
@@ -293,41 +297,201 @@ void FilamentApp2::run() {
     loadDirt();
     loadIBL();
 
-    for (auto& view: window->mViews) {
-        if (view.get() != window->mUiView) {
+    for (auto& view: mViews) {
+        if (view.get() != mUiView) {
             view->getView()->setScene(mScene);
         }
     }
 
     if (mSetupCallback) {
-        mSetupCallback(mEngine, window->mMainView->getView(), mScene);
+        mSetupCallback(mEngine, mMainView->getView(), mScene);
     }
 
     if (mImguiCallback) {
-        mAppGui = std::make_unique<FilamentAppGui>(mEngine, window->mUiView->getView(),
-                getRootAssetsPath() + "assets/fonts/Roboto-Medium.ttf");
+        mAppGui = std::make_unique<FilamentAppGui>(mEngine, mUiView->getView(),
+                mAssetLoader->resolve("assets/fonts/Roboto-Medium.ttf"));
     }
 
-    mDisplayManager->startRendering([this] { return doFrame(); });
+    mWindow = mDisplayManager->createWindow(mWindowTitle.c_str(), mInitialWindowWidth,
+            mInitialWindowHeight, mResizeable);
+
+    onSurfaceCreated();
+    onSurfaceChanged((int) mInitialWindowWidth, (int) mInitialWindowHeight);
+
+    mInitialized = true;
 }
 
+void FilamentApp2::run() {
+    init();
+
+    // The frame loop belongs to the display manager, because only it knows whether this thread
+    // owns the frame source, as a desktop event loop does, or is instead called by it, as under a
+    // browser's requestAnimationFrame.
+    //
+    // Deliberately, no shutdown() call follows: doFrame() performs it before reporting completion,
+    // and runFrameLoop() may return while the app is still running, so tearing down here would
+    // destroy the engine after the first frame under a non-blocking display manager.
+    mDisplayManager->runFrameLoop([this] { return doFrame(); });
+}
+
+void FilamentApp2::onSurfaceCreated() {
+    void* nativeWindow = mDisplayManager->getNativeWindow(mWindow);
+
+    if (mSwapChain) {
+        mEngine->destroy(mSwapChain);
+        mSwapChain = nullptr;
+    }
+
+    // A headless display manager never has a native window. The implication holds in one direction
+    // only: a windowed manager may also report nullptr, before its surface exists.
+    assert_invariant(!mHeadless || nativeWindow == nullptr);
+
+    if (mHeadless) {
+        mSwapChain = mEngine->createSwapChain((uint32_t) mWidth, (uint32_t) mHeight);
+    } else if (nativeWindow) {
+        mSwapChain = mEngine->createSwapChain(nativeWindow,
+                filament::SwapChain::CONFIG_HAS_STENCIL_BUFFER);
+    }
+
+    if (mSurfaceCreatedCallback && mEngine) {
+        mSurfaceCreatedCallback(mEngine);
+    }
+}
+
+void FilamentApp2::onSurfaceChanged(int width, int height) {
+    mWidth = width;
+    mHeight = height;
+
+    if (mWindow) {
+        mDisplayManager->onWindowResized(mWindow);
+    }
+
+    configureCamerasForWindow(mCameraParams);
+
+    if (mHeadless && mSwapChain && mEngine) {
+        mEngine->destroy(mSwapChain);
+        mSwapChain = mEngine->createSwapChain((uint32_t) mWidth, (uint32_t) mHeight);
+    }
+
+    if (mResize && mEngine && mMainView) {
+        mResize(mEngine, mMainView->getView());
+    }
+}
+
+void FilamentApp2::onSurfaceDestroyed() {
+    if (mSurfaceDestroyedCallback && mEngine) {
+        mSurfaceDestroyedCallback(mEngine);
+    }
+
+    if (mSwapChain && mEngine) {
+        mEngine->destroy(mSwapChain);
+        mEngine->flushAndWait();
+        mSwapChain = nullptr;
+    }
+}
+
+void FilamentApp2::captureScreenshot(utils::CString const& filepath) {
+    if (mViews.empty() || !mViews[0] || !mRenderer) {
+        return;
+    }
+    View* view = mViews[0]->getView();
+    if (!view) {
+        return;
+    }
+    filament::Viewport const& vp = view->getViewport();
+    size_t const byteCount = size_t(vp.width) * size_t(vp.height) * 4;
+
+    // The callback records the dimensions rather than the View. If the readback is still pending
+    // at shutdown, the callback runs from the engine's final purge, after the views are destroyed.
+    struct ScreenshotState {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        utils::CString filename;
+        FilamentApp2* app = nullptr;
+    };
+
+    backend::PixelBufferDescriptor buffer(
+            new uint8_t[byteCount], byteCount,
+            backend::PixelBufferDescriptor::PixelDataFormat::RGBA,
+            backend::PixelBufferDescriptor::PixelDataType::UBYTE,
+            [](void* buffer, size_t, void* user) {
+                std::unique_ptr<ScreenshotState> state(static_cast<ScreenshotState*>(user));
+                uint8_t* pixels = static_cast<uint8_t*>(buffer);
+                if (!state || !state->app) {
+                    delete[] pixels;
+                    return;
+                }
+
+                image::LinearImage image = image::toLinearWithAlpha<uint8_t>(
+                        state->width, state->height, state->width * 4, pixels);
+
+                std::ostringstream ss(std::ios::binary);
+                bool const encoded = imageio_lite::ImageEncoder::encode(ss,
+                        imageio_lite::ImageEncoder::Format::TIFF, image, "", "");
+
+                if (encoded) {
+                    std::string const data = ss.str();
+                    utils::Path out(state->filename.c_str_safe());
+                    if (!state->app->getAssetWriter()->write(out,
+                                reinterpret_cast<const uint8_t*>(data.data()), data.size())) {
+                        utils::slog.e << "Failed to write screenshot output file: "
+                                      << state->filename.c_str_safe() << utils::io::endl;
+                    }
+                } else {
+                    utils::slog.e << "Failed to encode screenshot TIFF for: "
+                                  << state->filename.c_str_safe() << utils::io::endl;
+                }
+
+                delete[] pixels;
+
+                // Quits after the screenshot completes.
+                state->app->close();
+            },
+            new ScreenshotState{ vp.width, vp.height, filepath, this });
+
+    mRenderer->readPixels((uint32_t) vp.left, (uint32_t) vp.bottom, vp.width, vp.height,
+            std::move(buffer));
+}
+
+View* FilamentApp2::getGuiView() const noexcept { return mAppGui ? mAppGui->getView() : nullptr; }
 
 bool FilamentApp2::doFrame() {
 #ifdef __EXCEPTIONS
     try {
 #endif
-        Window* window = mWindow.get();
-        if (!window) {
+        if (mClosed) {
+            shutdown();
             return true;
+        }
+
+        if (!mInitialized || !mSwapChain || !mRenderer) {
+            return false;
         }
 
         if (!UTILS_HAS_THREADING) {
             mEngine->execute();
         }
 
+        float timeStep = 1.0f / 60.0f;
+        double currentTime = 0.0;
+
+        // If we're in an instrumented mode (e.g. for testing), then the timestamp used in animation
+        // is not "real" time but virtualized. The following accounts for that.
+        bool const isFixedTime = mFixedTimeStep > 0.0f;
+        if (!isFixedTime) {
+            currentTime = mDisplayManager->getTime();
+            if (mLastDisplayManagerTime > 0.0) {
+                timeStep = float(currentTime - mLastDisplayManagerTime);
+            }
+            mLastDisplayManagerTime = currentTime;
+        } else {
+            currentTime = double(mCurrentFrame + 1) * double(mFixedTimeStep);
+            timeStep = mFixedTimeStep;
+        }
+
         // Allow the app to animate the scene if desired.
         if (mAnimation) {
-            mAnimation(mEngine, window->mMainView->getView(), mDisplayManager->getTime());
+            mAnimation(mEngine, mMainView->getView(), currentTime);
         }
 
         // Loop over fresh events twice: first stash them and let ImGui process them, then allow
@@ -363,25 +527,25 @@ bool FilamentApp2::doFrame() {
                         }
                     }
 #endif
-                    window->keyDown(event.key.code);
+                    keyDown(event.key.code);
                     break;
                 case AppEvent::Type::KEYUP:
-                    window->keyUp(event.key.code);
+                    keyUp(event.key.code);
                     break;
                 case AppEvent::Type::MOUSE_WHEEL:
-                    if (!wantCaptureMouse) window->mouseWheel(event.mouseWheel.delta);
+                    if (!wantCaptureMouse) mouseWheel(event.mouseWheel.delta);
                     break;
                 case AppEvent::Type::MOUSE_BUTTON_DOWN:
                     if (!wantCaptureMouse)
-                        window->mouseDown(event.mouseButton.button, event.mouseButton.x,
+                        mouseDown(event.mouseButton.button, event.mouseButton.x,
                                 event.mouseButton.y);
                     break;
                 case AppEvent::Type::MOUSE_BUTTON_UP:
                     if (!wantCaptureMouse)
-                        window->mouseUp(event.mouseButton.x, event.mouseButton.y);
+                        mouseUp(event.mouseButton.x, event.mouseButton.y);
                     break;
                 case AppEvent::Type::MOUSE_MOVE:
-                    if (!wantCaptureMouse) window->mouseMoved(event.mouseMove.x, event.mouseMove.y);
+                    if (!wantCaptureMouse) mouseMoved(event.mouseMove.x, event.mouseMove.y);
                     break;
                 case AppEvent::Type::DROP_FILE:
                     if (mDropHandler) {
@@ -389,11 +553,11 @@ bool FilamentApp2::doFrame() {
                     }
                     break;
                 case AppEvent::Type::RESIZED:
-                    window->resize(mCameraParams);
+                    resize(mCameraParams);
                     // Call the resize callback, if this FilamentApp2 has one. This must be done
                     // after configureCamerasForWindow, so the viewports are correct.
                     if (mResize) {
-                        mResize(mEngine, window->mMainView->getView());
+                        mResize(mEngine, mMainView->getView());
                     }
                     break;
                 default:
@@ -408,21 +572,15 @@ bool FilamentApp2::doFrame() {
             return true;
         }
 
-        // Calculate the time step.
-        static double lastTime = 0;
-        double now = mDisplayManager->getTime();
-        const float timeStep = lastTime > 0 ? (float) (now - lastTime) : (float) (1.0f / 60.0f);
-        lastTime = now;
-
         // Populate the UI scene, regardless of whether Filament wants to a skip frame. We should
         // always let ImGui generate a command list; if it skips a frame it'll destroy its widgets.
         if (mAppGui) {
-            mAppGui->render(timeStep, mDisplayManager, window->mWindow, mImguiCallback,
+            mAppGui->render(timeStep, mDisplayManager, mWindow, mImguiCallback,
                     mMousePressed);
         }
 
         // Update the camera manipulators for each view.
-        for (auto const& view: window->mViews) {
+        for (auto const& view: mViews) {
             auto* cm = view->getCameraManipulator();
             if (cm) {
                 cm->update(timeStep);
@@ -431,18 +589,18 @@ bool FilamentApp2::doFrame() {
 
         // Update the position and orientation of the two cameras.
         filament::math::float3 eye, center, up;
-        window->mMainCameraMan->getLookAt(&eye, &center, &up);
-        window->mMainCamera->lookAt(eye, center, up);
+        mMainCameraMan->getLookAt(&eye, &center, &up);
+        mMainCamera->lookAt(eye, center, up);
 
-        window->mDebugCameraMan->getLookAt(&eye, &center, &up);
-        window->mDebugCamera->lookAt(eye, center, up);
-        window->mDebugCamera->setExposure(window->mMainCamera->getAperture(),
-                window->mMainCamera->getShutterSpeed(), window->mMainCamera->getSensitivity());
+        mDebugCameraMan->getLookAt(&eye, &center, &up);
+        mDebugCamera->lookAt(eye, center, up);
+        mDebugCamera->setExposure(mMainCamera->getAperture(),
+                mMainCamera->getShutterSpeed(), mMainCamera->getSensitivity());
 
-        window->mOrthoCamera->setExposure(window->mMainCamera->getAperture(),
-                window->mMainCamera->getShutterSpeed(), window->mMainCamera->getSensitivity());
+        mOrthoCamera->setExposure(mMainCamera->getAperture(),
+                mMainCamera->getShutterSpeed(), mMainCamera->getSensitivity());
 
-        auto const fci = window->mMainView->getView()->getFroxelConfigurationInfo();
+        auto const fci = mMainView->getView()->getFroxelConfigurationInfo();
         if (UTILS_UNLIKELY(fci.age != mFroxelInfoAge)) {
             mFroxelInfoAge = fci.age;
             auto width = fci.info.width;
@@ -487,12 +645,13 @@ bool FilamentApp2::doFrame() {
                 mFroxelGridEnabled);
 
         // Update the cube distortion matrix used for frustum visualization.
-        auto const csm = window->mMainView->getView()->getDirectionalShadowCameras();
+        auto const csm = mMainView->getView()->getDirectionalShadowCameras();
         // show/hide the cascades
         for (size_t i = 0; i < 4; i++) {
             rcm.setLayerMask(rcm.getInstance(mLightmapCubes[i].getSolidRenderable()), 0x3, 0x0);
             rcm.setLayerMask(rcm.getInstance(mLightmapCubes[i].getWireFrameRenderable()), 0x3, 0x0);
         }
+
         if (!csm.empty()) {
             for (size_t i = 0, c = csm.size(); i < c; i++) {
                 if (csm[i]) {
@@ -506,49 +665,58 @@ bool FilamentApp2::doFrame() {
             }
         }
 
-        mCameraCube->mapFrustum(*mEngine, window->mMainCamera);
-        mCameraGrid->mapFrustum(*mEngine, window->mMainCamera);
-        Renderer* renderer = window->getRenderer();
+        mCameraCube->mapFrustum(*mEngine, mMainCamera);
+        mCameraGrid->mapFrustum(*mEngine, mMainCamera);
 
         if (mPreRender) {
-            mPreRender(mEngine, window->mViews[0]->getView(), mScene, renderer);
+            mPreRender(mEngine, mViews[0]->getView(), mScene, mRenderer);
         }
 
         if (mReconfigureCameras) {
-            window->configureCamerasForWindow(mCameraParams);
+            configureCamerasForWindow(mCameraParams);
             mReconfigureCameras = false;
         }
 
         if (mIsSplitView) {
-            if (!window->mOrthoView->getView()->hasCamera()) {
-                auto const csm = window->mMainView->getView()->getDirectionalShadowCameras();
+            if (!mOrthoView->getView()->hasCamera()) {
+                auto const csm = mMainView->getView()->getDirectionalShadowCameras();
                 if (!csm.empty()) {
                     // here we could choose the cascade
                     Camera const* debugDirectionalShadowCamera = csm[0];
                     if (debugDirectionalShadowCamera) {
-                        window->mOrthoView->setCamera(
+                        mOrthoView->setCamera(
                                 const_cast<Camera*>(debugDirectionalShadowCamera));
                     }
                 }
             }
         }
 
-        if (renderer->beginFrame(window->getSwapChain())) {
+        if (mRenderer->beginFrame(mSwapChain)) {
             for (filament::View* offscreenView: mOffscreenViews) {
-                renderer->render(offscreenView);
+                mRenderer->render(offscreenView);
             }
-            for (auto const& view: window->mViews) {
-                renderer->render(view->getView());
+            for (auto const& view: mViews) {
+                mRenderer->render(view->getView());
             }
 
-            mDisplayManager->onFrameFinished(window->mWindow, mEngine, renderer);
+            mDisplayManager->onFrameFinished(mWindow, mEngine, mRenderer);
 
             if (mPostRender) {
-                mPostRender(mEngine, window->mViews[0]->getView(), mScene, renderer);
+                mPostRender(mEngine, mViews[0]->getView(), mScene, mRenderer);
             }
-            renderer->endFrame();
+
+            if (!mScreenshotPath.empty() && mCurrentFrame >= mWarmupFrames) {
+                captureScreenshot(mScreenshotPath);
+
+                // Ensures we only take one screenshot.
+                mWarmupFrames = MAX_WARMUP_FRAMES;
+            }
+
+            mRenderer->endFrame();
+            mCurrentFrame++;
         } else {
             ++mSkippedFrames;
+            mDisplayManager->onFrameSkipped();
         }
 
 #ifdef __EXCEPTIONS
@@ -565,26 +733,59 @@ bool FilamentApp2::doFrame() {
 }
 
 void FilamentApp2::shutdown() {
+    if (!mInitialized) {
+        return;
+    }
+
     if (mAppGui) {
         mAppGui.reset();
     }
 
-    mCleanupCallback(mEngine, mWindow->mMainView->getView(), mScene);
+    if (mCleanupCallback) {
+        mCleanupCallback(mEngine, mMainView ? mMainView->getView() : nullptr, mScene);
+    }
 
     mCameraCube.reset();
     mCameraGrid.reset();
     mLightmapCubes.clear();
-    mWindow.reset();
-    mPrimarySwapChain = nullptr;
+
+    mViews.clear();
+    if (mEngine) {
+        utils::EntityManager& em = utils::EntityManager::get();
+        for (auto e: mCameraEntities) {
+            mEngine->destroyCameraComponent(e);
+            em.destroy(e);
+        }
+        if (mRenderer) {
+            mEngine->destroy(mRenderer);
+            mRenderer = nullptr;
+        }
+        if (mSwapChain) {
+            mEngine->destroy(mSwapChain);
+            mSwapChain = nullptr;
+        }
+    }
+
+    if (mWindow) {
+        mDisplayManager->destroyWindow(mWindow);
+        mWindow = nullptr;
+    }
+
+    delete mMainCameraMan;
+    mMainCameraMan = nullptr;
+    delete mDebugCameraMan;
+    mDebugCameraMan = nullptr;
 
     mIBL.reset();
-    mEngine->destroy(mDepthMI);
-    mEngine->destroy(mDepthMaterial);
-    mEngine->destroy(mDefaultMaterial);
-    mEngine->destroy(mTransparentMaterial);
-    mEngine->destroy(mScene);
-    Engine::destroy(&mEngine);
-    mEngine = nullptr;
+    if (mEngine) {
+        mEngine->destroy(mDepthMI);
+        mEngine->destroy(mDepthMaterial);
+        mEngine->destroy(mDefaultMaterial);
+        mEngine->destroy(mTransparentMaterial);
+        mEngine->destroy(mScene);
+        Engine::destroy(&mEngine);
+        mEngine = nullptr;
+    }
 
     if (mVulkanPlatform) {
         filament::app::destroyVulkanPlatform(mVulkanPlatform);
@@ -594,40 +795,22 @@ void FilamentApp2::shutdown() {
         filament::app::destroyWebGPUPlatform(mWebGPUPlatform);
         mWebGPUPlatform = nullptr;
     }
-}
 
-// RELATIVE_ASSET_PATH is set inside samples/CMakeLists.txt and used to support multi-configuration
-// generators, like Visual Studio or Xcode.
-#ifndef RELATIVE_ASSET_PATH
-#define RELATIVE_ASSET_PATH "."
-#endif
-
-const utils::Path& FilamentApp2::getRootAssetsPath() {
-    static const utils::Path root =
-            utils::Path::getCurrentExecutable().getParent() + RELATIVE_ASSET_PATH;
-    return root;
+    mInitialized = false;
 }
 
 void FilamentApp2::loadIBL(std::string_view path) {
     Path iblPath(path);
-    if (!iblPath.exists()) {
-        std::cerr << "The specified IBL path does not exist: " << iblPath << std::endl;
-        return;
-    }
 
     // Note that IBL holds a skybox, and Scene also holds a reference.  We cannot release IBL's
     // skybox until after new skybox has been set in the scene.
     std::unique_ptr<IBL> oldIBL = std::move(mIBL);
-    mIBL = std::make_unique<IBL>(*mEngine);
+    mIBL = std::make_unique<IBL>(*mEngine, mAssetLoader);
 
-    if (!iblPath.isDirectory()) {
+    // We can't use isDirectory() on Android assets since they don't map to filesystem
+    // Try directory first, then equirect
+    if (!mIBL->loadFromDirectory(iblPath)) {
         if (!mIBL->loadFromEquirect(iblPath)) {
-            std::cerr << "Could not load the specified IBL: " << iblPath << std::endl;
-            mIBL.reset(nullptr);
-            return;
-        }
-    } else {
-        if (!mIBL->loadFromDirectory(iblPath)) {
             std::cerr << "Could not load the specified IBL: " << iblPath << std::endl;
             mIBL.reset(nullptr);
             return;
@@ -652,19 +835,17 @@ void FilamentApp2::loadDirt() {
     if (!mDirtPath.empty()) {
         Path dirtPath(mDirtPath);
 
-        if (!dirtPath.exists()) {
-            std::cerr << "The specified dirt file does not exist: " << dirtPath << std::endl;
-            return;
-        }
-
-        if (!dirtPath.isFile()) {
-            std::cerr << "The specified dirt path is not a file: " << dirtPath << std::endl;
-            return;
-        }
-
         int w, h, n;
+        unsigned char* data = nullptr;
 
-        unsigned char* data = stbi_load(dirtPath.getAbsolutePath().c_str(), &w, &h, &n, 3);
+        auto buf = mAssetLoader->load(dirtPath);
+        if (!buf.empty()) {
+            data = stbi_load_from_memory(buf.data(), buf.size(), &w, &h, &n, 3);
+        }
+
+        if (!data) {
+            return;
+        }
         assert(n == 3);
 
         mDirt = Texture::Builder()
@@ -701,97 +882,7 @@ bool FilamentApp2::isFroxelGridEnabled() const noexcept { return !!mFroxelGridEn
 
 // ------------------------------------------------------------------------------------------------
 
-FilamentApp2::Window::Window(FilamentApp2* filamentApp, std::string title,
-        WindowCameraParams const& cameraParams, size_t w, size_t h)
-        : mDisplayManager(filamentApp->mDisplayManager),
-          mEngine(filamentApp->mEngine),
-          mApp(filamentApp) {
-    mWindow = mDisplayManager->createWindow(title.c_str(), w, h, filamentApp->mResizeable,
-            filamentApp->mHeadless);
-
-    void* nativeWindow = mDisplayManager->getNativeWindow(mWindow);
-    auto engine = mEngine;
-
-    mWidth = w;
-    mHeight = h;
-
-    // Write back the active feature level.
-    filamentApp->mFeatureLevel = engine->getActiveFeatureLevel();
-
-
-    if (filamentApp->mHeadless) {
-        mSwapChain = engine->createSwapChain((uint32_t) w, (uint32_t) h);
-    } else {
-        mSwapChain = engine->createSwapChain(nativeWindow,
-                filament::SwapChain::CONFIG_HAS_STENCIL_BUFFER);
-    }
-    filamentApp->mPrimarySwapChain = mSwapChain;
-
-    mRenderer = engine->createRenderer();
-
-    // create cameras
-    utils::EntityManager& em = utils::EntityManager::get();
-    em.create(3, mCameraEntities);
-    mCameras[0] = mMainCamera = engine->createCamera(mCameraEntities[0]);
-    mCameras[1] = mDebugCamera = engine->createCamera(mCameraEntities[1]);
-    mCameras[2] = mOrthoCamera = engine->createCamera(mCameraEntities[2]);
-
-    // set exposure
-    for (auto camera: mCameras) {
-        camera->setExposure(16.0f, 1 / 125.0f, 100.0f);
-    }
-
-    // create views
-    mViews.emplace_back(mMainView = new CView(*mRenderer, "Main View"));
-    if (filamentApp->mIsSplitView) {
-        mViews.emplace_back(mDepthView = new CView(*mRenderer, "Depth View"));
-        mViews.emplace_back(mGodView = new GodView(*mRenderer, "God View"));
-        mViews.emplace_back(mOrthoView = new CView(*mRenderer, "Shadow View"));
-    }
-    mViews.emplace_back(mUiView = new CView(*mRenderer, "UI View"));
-
-    // set-up the camera manipulators
-    mMainCameraMan =
-            CameraManipulator::Builder().targetPosition(0, 0, -4).flightMoveDamping(15.0).build(
-                    filamentApp->mCameraMode);
-    mDebugCameraMan =
-            CameraManipulator::Builder().targetPosition(0, 0, -4).flightMoveDamping(15.0).build(
-                    filamentApp->mCameraMode);
-
-    mMainView->setCamera(mMainCamera);
-    mMainView->setCameraManipulator(mMainCameraMan);
-    if (filamentApp->mIsSplitView) {
-        // Depth view always uses the main camera
-        mDepthView->setCamera(mMainCamera);
-        mDepthView->setCameraManipulator(mMainCameraMan);
-
-        // The god view uses the main camera for culling, but the debug camera for viewing
-        mGodView->setCamera(mMainCamera);
-        mGodView->setGodCamera(mDebugCamera);
-        mGodView->setCameraManipulator(mDebugCameraMan);
-    }
-
-    // configure the cameras
-    configureCamerasForWindow(cameraParams);
-
-    mMainCamera->lookAt({ 4, 0, -4 }, { 0, 0, -4 }, { 0, 1, 0 });
-}
-
-FilamentApp2::Window::~Window() {
-    mViews.clear();
-    utils::EntityManager& em = utils::EntityManager::get();
-    for (auto e: mCameraEntities) {
-        mEngine->destroyCameraComponent(e);
-        em.destroy(e);
-    }
-    mEngine->destroy(mRenderer);
-    mEngine->destroy(mSwapChain);
-    mDisplayManager->destroyWindow(mWindow);
-    delete mMainCameraMan;
-    delete mDebugCameraMan;
-}
-
-void FilamentApp2::Window::mouseDown(int button, ssize_t x, ssize_t y) {
+void FilamentApp2::mouseDown(int button, ssize_t x, ssize_t y) {
     fixupMouseCoordinatesForHdpi(x, y);
     y = mHeight - y;
     for (auto const& view: mViews) {
@@ -803,7 +894,7 @@ void FilamentApp2::Window::mouseDown(int button, ssize_t x, ssize_t y) {
     }
 }
 
-void FilamentApp2::Window::mouseWheel(ssize_t x) {
+void FilamentApp2::mouseWheel(ssize_t x) {
     if (mMouseEventTarget) {
         mMouseEventTarget->mouseWheel(x);
     } else {
@@ -816,7 +907,7 @@ void FilamentApp2::Window::mouseWheel(ssize_t x) {
     }
 }
 
-void FilamentApp2::Window::mouseUp(ssize_t x, ssize_t y) {
+void FilamentApp2::mouseUp(ssize_t x, ssize_t y) {
     fixupMouseCoordinatesForHdpi(x, y);
     if (mMouseEventTarget) {
         y = mHeight - y;
@@ -825,7 +916,7 @@ void FilamentApp2::Window::mouseUp(ssize_t x, ssize_t y) {
     }
 }
 
-void FilamentApp2::Window::mouseMoved(ssize_t x, ssize_t y) {
+void FilamentApp2::mouseMoved(ssize_t x, ssize_t y) {
     fixupMouseCoordinatesForHdpi(x, y);
     y = mHeight - y;
     if (mMouseEventTarget) {
@@ -835,7 +926,7 @@ void FilamentApp2::Window::mouseMoved(ssize_t x, ssize_t y) {
     mLastY = y;
 }
 
-void FilamentApp2::Window::keyDown(AppKey key) {
+void FilamentApp2::keyDown(AppKey key) {
     auto& eventTarget = mKeyEventTarget[key];
 
     // keyDown events can be sent multiple times per key (for key repeat)
@@ -845,7 +936,7 @@ void FilamentApp2::Window::keyDown(AppKey key) {
     }
 
     // Decide which view will get this key's corresponding keyUp event.
-    // If we're currently in a mouse grap session, it should be the mouse grab's target view.
+    // If we're currently in a mouse grab session, it should be the mouse grab's target view.
     // Otherwise, it should be whichever view we're currently hovering over.
     CView* targetView = nullptr;
     if (mMouseEventTarget) {
@@ -865,7 +956,7 @@ void FilamentApp2::Window::keyDown(AppKey key) {
     }
 }
 
-void FilamentApp2::Window::keyUp(AppKey key) {
+void FilamentApp2::keyUp(AppKey key) {
     auto& eventTarget = mKeyEventTarget[key];
     if (!eventTarget) {
         return;
@@ -874,49 +965,67 @@ void FilamentApp2::Window::keyUp(AppKey key) {
     eventTarget = nullptr;
 }
 
-void FilamentApp2::Window::fixupMouseCoordinatesForHdpi(ssize_t& x, ssize_t& y) const {
-    uint32_t dw, dh, ww, wh;
+void FilamentApp2::fixupMouseCoordinatesForHdpi(ssize_t& x, ssize_t& y) const {
+    if (!mWindow) {
+        return;
+    }
+    uint32_t dw = 0, dh = 0, ww = 0, wh = 0;
     mDisplayManager->getDrawableSize(mWindow, &dw, &dh);
     mDisplayManager->getWindowSize(mWindow, &ww, &wh);
-    x = x * (ssize_t) dw / (ssize_t) ww;
-    y = y * (ssize_t) dh / (ssize_t) wh;
+    if (ww > 0 && wh > 0) {
+        x = x * (ssize_t) dw / (ssize_t) ww;
+        y = y * (ssize_t) dh / (ssize_t) wh;
+    }
 }
 
-void FilamentApp2::Window::resize(WindowCameraParams const& cameraParams) {
-    mDisplayManager->onWindowResized(mWindow);
+void FilamentApp2::resize(WindowCameraParams const& cameraParams) {
+    if (mWindow) {
+        mDisplayManager->onWindowResized(mWindow);
+    }
     configureCamerasForWindow(cameraParams);
 }
 
-void FilamentApp2::Window::configureCamerasForWindow(WindowCameraParams const& cameraParams) {
+void FilamentApp2::configureCamerasForWindow(WindowCameraParams const& cameraParams) {
     float dpiScaleX = 1.0f;
     float dpiScaleY = 1.0f;
 
     // If the app is not headless, query the window for its physical & virtual sizes.
-    if (!mApp->mHeadless) {
-        uint32_t width, height;
-        mDisplayManager->getDrawableSize(mWindow, &width, &height);
-        mWidth = (size_t) width;
-        mHeight = (size_t) height;
+    if (!mHeadless) {
+        if (mWindow) {
+            uint32_t width = 0, height = 0;
+            mDisplayManager->getDrawableSize(mWindow, &width, &height);
+            mWidth = (size_t) width;
+            mHeight = (size_t) height;
 
-        uint32_t virtualWidth, virtualHeight;
-        mDisplayManager->getWindowSize(mWindow, &virtualWidth, &virtualHeight);
-        dpiScaleX = (float) width / virtualWidth;
-        dpiScaleY = (float) height / virtualHeight;
-    } else {
-        uint32_t width, height;
-        mDisplayManager->getWindowSize(mWindow, &width, &height);
-        if (width != mWidth || height != mHeight) {
-            mWidth = width;
-            mHeight = height;
-            if (mSwapChain) {
-                mEngine->destroy(mSwapChain);
+            uint32_t virtualWidth = 0, virtualHeight = 0;
+            mDisplayManager->getWindowSize(mWindow, &virtualWidth, &virtualHeight);
+            if (virtualWidth > 0 && virtualHeight > 0) {
+                dpiScaleX = (float) width / virtualWidth;
+                dpiScaleY = (float) height / virtualHeight;
             }
-            mSwapChain = mEngine->createSwapChain((uint32_t) width, (uint32_t) height);
+        }
+    } else {
+        if (mWindow) {
+            uint32_t width = 0, height = 0;
+            mDisplayManager->getWindowSize(mWindow, &width, &height);
+            if (width != mWidth || height != mHeight) {
+                mWidth = width;
+                mHeight = height;
+                if (mSwapChain && mEngine) {
+                    mEngine->destroy(mSwapChain);
+                }
+                if (mEngine) {
+                    mSwapChain = mEngine->createSwapChain((uint32_t) width, (uint32_t) height);
+                }
+            }
         }
     }
 
     const uint32_t width = mWidth;
     const uint32_t height = mHeight;
+    if (width == 0 || height == 0) {
+        return;
+    }
 
     const float3 at(0, 0, -4);
     const double ratio = double(height) / double(width);
@@ -930,7 +1039,7 @@ void FilamentApp2::Window::configureCamerasForWindow(WindowCameraParams const& c
     double far = cameraParams.far;
     auto aspectRatio = double(mainWidth) / height;
     if (mMainView->getView()->getStereoscopicOptions().enabled) {
-        const int ec = mApp->mStereoscopicEyeCount;
+        const int ec = mStereoscopicEyeCount;
         aspectRatio = double(mainWidth) / ec / height;
 
         mat4 projections[4];
@@ -961,7 +1070,7 @@ void FilamentApp2::Window::configureCamerasForWindow(WindowCameraParams const& c
 
 // ------------------------------------------------------------------------------------------------
 
-FilamentApp2::CView::CView(Renderer& renderer, std::string name)
+FilamentApp2::CView::CView(Renderer& renderer, utils::CString name)
         : engine(*renderer.getEngine()),
           mName(name) {
     view = engine.createView();

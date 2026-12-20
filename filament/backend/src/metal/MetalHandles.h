@@ -301,6 +301,9 @@ struct PixelBufferShape {
     // Offset into the buffer where the pixel data begins.
     uint32_t sourceOffset;
 
+    // totalBytes minus the last row's trailing padding.
+    uint32_t sourceBytes;
+
     static PixelBufferShape compute(const PixelBufferDescriptor& data, TextureFormat format,
             MTLSize size, uint32_t byteOffset);
 };
@@ -500,7 +503,8 @@ struct MetalTimerQuery : public HwTimerQuery {
 
     struct Status {
         std::atomic<bool> available {false};
-        std::atomic<uint64_t> elapsed {0};   // only valid if available is true
+        std::atomic<uint64_t> startNs {0};     // GPUStartTime of the begin command buffer
+        std::atomic<uint64_t> elapsedNs {0};   // only valid if available is true
     };
 
     std::shared_ptr<Status> status;

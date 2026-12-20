@@ -29,6 +29,10 @@
 
 #include <tsl/robin_map.h>
 
+namespace test {
+struct SkipFrameTestPeer;
+} // namespace test
+
 namespace filament::backend {
 
 struct VulkanFramebuffer;
@@ -42,10 +46,6 @@ struct VulkanRenderPass;
 //
 class VulkanFboCache {
 public:
-    constexpr static VulkanLayout FINAL_COLOR_ATTACHMENT_LAYOUT = VulkanLayout::COLOR_ATTACHMENT;
-    constexpr static VulkanLayout FINAL_RESOLVE_ATTACHMENT_LAYOUT = VulkanLayout::COLOR_ATTACHMENT;
-    constexpr static VulkanLayout FINAL_DEPTH_STENCIL_ATTACHMENT_LAYOUT = VulkanLayout::DEPTH_STENCIL_ATTACHMENT;
-
     // RenderPassKey is a small POD representing the immutable state that is used to construct
     // a VkRenderPass. It is hashed and used as a lookup key.
     struct alignas(8) RenderPassKey {
@@ -109,6 +109,14 @@ public:
             fvkmemory::ResourceManager* resManager,
             fvkmemory::resource_ptr<VulkanRenderTarget> renderTarget) noexcept;
 
+    // Creates a VkFramebuffer handle without caching it. The caller owns the returned framebuffer
+    // and is responsible for its lifetime. Note that the render pass in config only needs to be
+    // valid for the duration of this call; afterwards the framebuffer can be used with any
+    // compatible render pass.
+    fvkmemory::resource_ptr<VulkanFramebuffer> createFramebuffer(FboKey const& config,
+            fvkmemory::ResourceManager* resManager,
+            fvkmemory::resource_ptr<VulkanRenderTarget> renderTarget) const;
+
     // Retrieves or creates a VkRenderPass handle.
     fvkmemory::resource_ptr<VulkanRenderPass> getRenderPass(
         RenderPassKey const& config, fvkmemory::ResourceManager* resManager) noexcept;
@@ -116,13 +124,18 @@ public:
     // Evicts old unused Vulkan objects. Call this once per frame.
     void gc() noexcept;
 
-    // Frees all Framebuffer objects. Call this every time a the swapchain is resized
-    void resetFramebuffers() noexcept;
+    // Evicts old unused VkFramebuffer entries without aging VkRenderPass entries.
+    void gcFramebuffers() noexcept;
+
+    // Evicts all cached VkFramebuffer entries immediately. VkRenderPass entries are kept and age
+    // out through gc().
+    void evictAll() noexcept;
 
     // Frees all Vulkan objects. Call this during shutdown before the device is destroyed.
     void terminate() noexcept;
 
 private:
+    friend struct ::test::SkipFrameTestPeer;
     VkDevice mDevice;
     using FboMap = tsl::robin_map<FboKey, FboVal, FboKeyHashFn, FboKeyEqualFn>;
     FboMap mFramebufferCache;
@@ -131,6 +144,7 @@ private:
     RenderPassMap mRenderPassCache;
     tsl::robin_map<VkRenderPass, uint32_t> mRenderPassRefCount;
     uint32_t mCurrentTime = 0;
+    uint32_t mRenderPassTime = 0;
     uint32_t mTimeBeforeEvictionFbo;
 };
 

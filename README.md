@@ -33,7 +33,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.google.android.filament:filament-android:1.75.0'
+    implementation 'com.google.android.filament:filament-android:1.82.0'
 }
 ```
 
@@ -52,7 +52,7 @@ Here are all the libraries available in the group `com.google.android.filament`:
 iOS projects can use CocoaPods to install the latest release:
 
 ```shell
-pod 'Filament', '~> 1.75.0'
+pod 'Filament', '~> 1.82.0'
 ```
 
 ## Documentation
@@ -102,8 +102,10 @@ pod 'Filament', '~> 1.75.0'
 - HDR/linear lighting
 - Metallic workflow
 - Clear coat
+- Retroreflection
 - Anisotropic lighting
 - Approximated translucent (subsurface) materials
+- Diffuse transmission
 - Cloth/fabric/sheen shading
 - Normal mapping & ambient occlusion mapping
 - Image-based lighting
@@ -160,11 +162,15 @@ pod 'Filament', '~> 1.75.0'
 - Extensions
   - [x] KHR_draco_mesh_compression
   - [x] KHR_lights_punctual
+  - [x] KHR_materials_anisotropy
   - [x] KHR_materials_clearcoat
+  - [x] KHR_materials_diffuse_transmission
   - [x] KHR_materials_dispersion
   - [x] KHR_materials_emissive_strength
   - [x] KHR_materials_ior
+  - [x] KHR_materials_iridescence
   - [x] KHR_materials_pbrSpecularGlossiness
+  - [x] KHR_materials_retroreflection
   - [x] KHR_materials_sheen
   - [x] KHR_materials_specular
   - [x] KHR_materials_transmission
@@ -281,7 +287,8 @@ using the `libiblprefilter` library.
 ## How to make contributions
 
 Please read and follow the steps in [CONTRIBUTING.md](/CONTRIBUTING.md). Make sure you are
-familiar with the [code style](/CODE_STYLE.md).
+familiar with the [code style](/CODE_STYLE.md). For reporting vulnerabilities, please consult
+our [Security Policy](/SECURITY.md).
 
 ## Directory structure
 

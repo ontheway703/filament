@@ -16,20 +16,22 @@
 
 #include "ParametersProcessor.h"
 
-#include <filamat/Enums.h>
-#include <utils/Status.h>
-#include <utils/sstream.h>
-
 #include <private/filament/BufferInterfaceBlock.h>
 #include <private/filament/Variant.h>
 
+#include <filamat/Enums.h>
+
 #include <backend/DriverEnums.h>
+
+#include <utils/sstream.h>
+#include <utils/Status.h>
 
 #include <math/vec3.h>
 
 #include <algorithm>
 #include <iostream>
 #include <string_view>
+
 #include <ctype.h>
 
 using namespace filamat;
@@ -76,7 +78,13 @@ static Status processName(MaterialBuilder& builder, const JsonishValue& value) {
 }
 
 static Status processApiLevel(MaterialBuilder& builder, const JsonishValue& value) {
-    builder.setApiLevel(value.toJsonNumber()->getFloat());
+    const int apiLevel = value.toJsonNumber()->getFloat();
+    if (apiLevel < 1 || apiLevel > filament::UNSTABLE_MATERIAL_API_LEVEL) {
+        io::sstream errorMessage;
+        errorMessage << "parameters: api level must be between 1 and " << filament::UNSTABLE_MATERIAL_API_LEVEL;
+        return Status::invalidArgument(errorMessage.c_str());
+    }
+    builder.setApiLevel(apiLevel);
     return Status::ok();
 }
 
@@ -1316,14 +1324,13 @@ static Status processVariantFilter(MaterialBuilder& builder, const JsonishValue&
     using filament::Variant;
     static const std::unordered_map<std::string_view, filament::UserVariantFilterBit> strToEnum  = [] {
         std::unordered_map<std::string_view, filament::UserVariantFilterBit> strToEnum;
-        strToEnum["directionalLighting"]    = filament::UserVariantFilterBit::DIRECTIONAL_LIGHTING;
-        strToEnum["dynamicLighting"]        = filament::UserVariantFilterBit::DYNAMIC_LIGHTING;
         strToEnum["shadowReceiver"]         = filament::UserVariantFilterBit::SHADOW_RECEIVER;
         strToEnum["skinning"]               = filament::UserVariantFilterBit::SKINNING;
         strToEnum["vsm"]                    = filament::UserVariantFilterBit::VSM;
         strToEnum["fog"]                    = filament::UserVariantFilterBit::FOG;
         strToEnum["ssr"]                    = filament::UserVariantFilterBit::SSR;
         strToEnum["stereo"]                 = filament::UserVariantFilterBit::STE;
+        strToEnum["motionVectors"]          = filament::UserVariantFilterBit::MOTION_VECTORS;
         return strToEnum;
     }();
 
@@ -1342,6 +1349,11 @@ static Status processVariantFilter(MaterialBuilder& builder, const JsonishValue&
         }
 
         const std::string& s = elementValue->toJsonString()->getString();
+        // TODO: directionalLighting bit is removed 2026-09-21. Remove by 2026-12-31.
+        if (s == "directionalLighting") {
+            std::cerr << "Warning: directionalLighting variant filter is deprecated and ignored." << std::endl;
+            continue;
+        }
         if (!isStringValidEnum(strToEnum, s)) {
             io::sstream errorMessage;
             errorMessage << "variant_filter: variant " << s << " is not a valid variant";
@@ -1359,7 +1371,12 @@ static Status processUseDefaultDepthVariant(MaterialBuilder& builder, const Json
     if (value.toJsonBool()->getBool()) {
         builder.useDefaultDepthVariant();
     }
-    return Status::ok();;
+    return Status::ok();
+}
+
+static Status processIsDefaultMaterial(MaterialBuilder& builder, const JsonishValue& value) {
+    builder.isDefaultMaterial(value.toJsonBool()->getBool());
+    return Status::ok();
 }
 
 ParametersProcessor::ParametersProcessor() {
@@ -1411,6 +1428,7 @@ ParametersProcessor::ParametersProcessor() {
     mParameters["groupSize"]                     = { &processGroupSizes, Type::ARRAY };
     mParameters["stereoscopicType"]              = { &processStereoscopicType, Type::STRING };
     mParameters["useDefaultDepthVariant"]        = { &processUseDefaultDepthVariant, Type::BOOL };
+    mParameters["isDefaultMaterial"]             = { &processIsDefaultMaterial, Type::BOOL };
     mParameters["linearFog"]                     = { &processLinearFog, Type::BOOL };
     mParameters["shadowFarAttenuation"]          = { &processShadowFarAttenuation, Type::BOOL };
     mParameters["apiLevel"]                      = { &processApiLevel, Type::NUMBER };
@@ -1438,7 +1456,8 @@ Status ParametersProcessor::process(MaterialBuilder& builder, const JsonishObjec
 
         auto fPointer = mParameters[key].callback;
         if (Status status = fPointer(builder, *field); !status.isOk()) {
-            std::cerr << "Error while processing material json, key:\"" << key << "\"" << std::endl;
+            std::cerr << "Error while processing material json, key:\"" << key << "\"\n" << "Error message: "
+                    << status.getMessage() << std::endl;
             return status;
         }
     }

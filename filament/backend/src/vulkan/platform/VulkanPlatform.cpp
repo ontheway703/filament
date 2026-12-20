@@ -26,57 +26,154 @@
 #include <bluevk/BlueVK.h>
 
 #include <private/utils/FeatureFlagManager.h>
+#include <private/utils/InternalDebugRegistry.h>
 
+#include <utils/debug.h>
+#include <utils/ImmutableCString.h>
 #include <utils/Logger.h>
 #include <utils/Panic.h>
 #include <utils/PrivateImplementation-impl.h>
+
+#include <algorithm>
+#include <iterator>
 
 using namespace utils;
 using namespace bluevk;
 
 namespace filament::backend {
 
+struct VulkanPlatformPrivate {
+    using QueueAssignment = VulkanPlatform::QueueAssignment;
+    using QueueIndices = VulkanPlatform::QueueIndices;
+    using QueueFamilyDescription = VulkanPlatform::QueueFamilyDescription;
+    static constexpr uint32_t INVALID_VK_INDEX = VulkanPlatform::INVALID_VK_INDEX;
+
+    VkInstance mInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice mPhysicalDevice = VK_NULL_HANDLE;
+    VkDevice mDevice = VK_NULL_HANDLE;
+    QueueIndices mGraphicsQueue;
+    VkQueue mGraphicsQueueHandle = VK_NULL_HANDLE;
+    QueueIndices mAsyncQueue;
+    VkQueue mAsyncQueueHandle = VK_NULL_HANDLE;
+    QueueIndices mProtectedGraphicsQueue;
+    VkQueue mProtectedGraphicsQueueHandle = VK_NULL_HANDLE;
+    VulkanContext mContext = {};
+    VulkanPlatform::ExtensionSet mEnabledLayers;
+
+    bool mSharedContext = false;
+    bool mForceXCBSwapchain = false;
+
+    int64_t mPresentationTime = 0;
+};
+
 namespace {
 
-constexpr uint32_t INVALID_VK_INDEX = 0xFFFFFFFF;
+// Use #define to avoid unused variable warnings
+#define LAYER_VALIDATION_NAME "VK_LAYER_KHRONOS_validation"
+#define LAYER_LUNARG_API_DUMP_NAME "VK_LAYER_LUNARG_api_dump"
+#define LAYER_RENDERDOC_CAPTURE_NAME "VK_LAYER_RENDERDOC_Capture"
 
 using ExtensionSet = VulkanPlatform::ExtensionSet;
 
-inline bool setContains(ExtensionSet const& set, utils::CString const& extension) {
-    return set.find(extension) != set.end();
+// Redeclare to the anonymous namespace for convenience.
+using QueueAssignment = VulkanPlatformPrivate::QueueAssignment;
+using QueueIndices = VulkanPlatformPrivate::QueueIndices;
+using QueueFamilyDescription = VulkanPlatformPrivate::QueueFamilyDescription;
+constexpr uint32_t INVALID_VK_INDEX = VulkanPlatformPrivate::INVALID_VK_INDEX;
+
+inline utils::FixedCapacityVector<char const*> toCStrVector(ExtensionSet const& set) {
+    auto result = utils::FixedCapacityVector<char const*>::with_capacity(set.size());
+    for (auto const& item : set) {
+        result.push_back(item.c_str());
+    }
+    return result;
 }
 
+template<typename StringLike>
+inline std::string_view toStringView(StringLike const& str) {
+    if constexpr (std::is_same_v<std::decay_t<StringLike>, utils::ImmutableCString> ||
+                  std::is_same_v<std::decay_t<StringLike>, utils::CString>) {
+        return std::string_view(str.data(), str.size());
+    } else {
+        return std::string_view(str);
+    }
+}
+
+template<typename StringLike>
+inline bool setContains(ExtensionSet const& set, StringLike const& extension) {
+    std::string_view const target = toStringView(extension);
+    return std::find_if(set.cbegin(), set.cend(), [&](utils::ImmutableCString const& item) {
+        return std::string_view(item.data(), item.size()) == target;
+    }) != set.cend();
+}
+
+template<typename T>
+inline utils::ImmutableCString toImmutableCString(T const& str) {
+    if constexpr (std::is_same_v<std::decay_t<T>, utils::ImmutableCString>) {
+        return str;
+    } else if constexpr (std::is_same_v<std::decay_t<T>, std::string_view>) {
+        return utils::ImmutableCString(str.data(), str.size());
+    } else {
+        return utils::ImmutableCString(str);
+    }
+}
+
+template<typename... Args>
+inline void setInsert(ExtensionSet& set, Args&&... args) {
+    constexpr size_t count = sizeof...(args);
+    size_t const requiredCapacity = set.size() + count;
+    if (requiredCapacity > set.capacity()) {
+        set.reserve(requiredCapacity + 5);
+    }
+    auto pushOne = [&set](auto&& arg) {
+        if (!setContains(set, arg)) {
+            set.emplace_back(toImmutableCString(std::forward<decltype(arg)>(arg)));
+        }
+    };
+    (pushOne(std::forward<Args>(args)), ...);
+}
+
+template<typename StringLike>
+inline void setErase(ExtensionSet& set, StringLike const& extension) {
+    std::string_view const target = toStringView(extension);
+    auto it = std::find_if(set.begin(), set.end(), [&](utils::ImmutableCString const& item) {
+        return std::string_view(item.data(), item.size()) == target;
+    });
+    if (it != set.end()) {
+        set.erase(it);
+    }
+}
+
+ExtensionSet getLayers(bool enableRenderdoc) {
+    ExtensionSet TARGET_LAYERS = {
 #if FVK_ENABLED(FVK_DEBUG_VALIDATION)
-// These strings need to be allocated outside a function stack
-const std::string_view DESIRED_LAYERS[] = {
-    "VK_LAYER_KHRONOS_validation",
+        LAYER_VALIDATION_NAME,
 #if FVK_ENABLED(FVK_DEBUG_DUMP_API)
-    "VK_LAYER_LUNARG_api_dump",
+        LAYER_LUNARG_API_DUMP_NAME,
 #endif
-#if defined(ENABLE_RENDERDOC)
-    "VK_LAYER_RENDERDOC_Capture",
 #endif
-};
+    };
 
-FixedCapacityVector<const char*> getEnabledLayers() {
-    constexpr size_t kMaxEnabledLayersCount = sizeof(DESIRED_LAYERS) / sizeof(DESIRED_LAYERS[0]);
+    if (enableRenderdoc) {
+        setInsert(TARGET_LAYERS, LAYER_RENDERDOC_CAPTURE_NAME);
+    }
 
-    FixedCapacityVector<VkLayerProperties> const availableLayers
-            = fvkutils::enumerate(vkEnumerateInstanceLayerProperties);
-
-    auto enabledLayers = FixedCapacityVector<const char*>::with_capacity(kMaxEnabledLayersCount);
-    for (auto const& desired: DESIRED_LAYERS) {
-        for (VkLayerProperties const& layer: availableLayers) {
-            std::string_view const availableLayer(layer.layerName);
-            if (availableLayer == desired) {
-                enabledLayers.push_back(desired.data());
-                break;
-            }
+    ExtensionSet enabledLayers;
+    FixedCapacityVector<VkLayerProperties> const availableLayers =
+            fvkutils::enumerate(vkEnumerateInstanceLayerProperties);
+    for (auto const& desired: TARGET_LAYERS) {
+        auto itr = std::find_if(availableLayers.cbegin(), availableLayers.cend(),
+                [&](VkLayerProperties const& layer) {
+                    return std::string_view(layer.layerName) ==
+                           std::string_view(desired.data(), desired.size());
+                });
+        if (itr != availableLayers.cend()) {
+            FVK_LOGI << "Enabling Vulkan layer: " << desired.c_str();
+            setInsert(enabledLayers, desired);
         }
     }
     return enabledLayers;
 }
-#endif // FVK_EANBLED(FVK_DEBUG_VALIDATION)
 
 template<typename StructA, typename StructB>
 StructA* chainStruct(StructA* structA, StructB* structB) {
@@ -171,15 +268,13 @@ void printDepthFormats(VkPhysicalDevice device) {
 }
 #endif
 
-ExtensionSet getInstanceExtensions(ExtensionSet const& externallyRequiredExts = {}) {
-    ExtensionSet const TARGET_EXTS = {
+ExtensionSet getInstanceExtensions(ExtensionSet const& externallyRequiredExts,
+        bool enableDebugUtils) {
+    ExtensionSet TARGET_EXTS = {
         // Request all cross-platform extensions.
         VK_KHR_SURFACE_EXTENSION_NAME,
 
-        // Request these if available.
-#if FVK_ENABLED(FVK_DEBUG_DEBUG_UTILS)
-        VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
-#endif
+    // Request these if available.
 #if defined(__APPLE__)
         VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
 #endif
@@ -188,34 +283,35 @@ ExtensionSet getInstanceExtensions(ExtensionSet const& externallyRequiredExts = 
         VK_EXT_DEBUG_REPORT_EXTENSION_NAME,
 #endif
     };
+
+    if (enableDebugUtils) {
+        setInsert(TARGET_EXTS, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    }
+
     ExtensionSet exts;
     FixedCapacityVector<VkExtensionProperties> const availableExts =
             fvkutils::enumerate(vkEnumerateInstanceExtensionProperties,
                     static_cast<char const*>(nullptr) /* pLayerName */);
     for (auto const& extension: availableExts) {
-        // The cast is to force the non-literal constructor of CString, which assumes
-        // null-terminated strings.
-        utils::CString name{ (char const*) extension.extensionName };
+        std::string_view name { extension.extensionName };
 
         // To workaround an Adreno bug where the extension name could be of 0 length.
-        if (name.size() == 0) {
+        if (name.empty()) {
             continue;
         }
 
         if (setContains(TARGET_EXTS, name) || setContains(externallyRequiredExts, name)) {
-            exts.insert(name);
+            setInsert(exts, name);
         }
     }
     return exts;
 }
 
-ExtensionSet getDeviceExtensions(VkPhysicalDevice device) {
+ExtensionSet getDeviceExtensions(VkPhysicalDevice device, bool enableDebugUtils = false,
+        ExtensionSet const& enabledLayers = {}) {
     ExtensionSet const TARGET_EXTS = {
-#if FVK_ENABLED(FVK_DEBUG_DEBUG_UTILS)
-        VK_EXT_DEBUG_MARKER_EXTENSION_NAME,
-#endif
-        // We only support external image for Android for now, but nothing bars us from
-        // supporting other platforms.
+    // We only support external image for Android for now, but nothing bars us from
+    // supporting other platforms.
 #if defined(__ANDROID__)
 
         // Required for external images
@@ -227,12 +323,18 @@ ExtensionSet getDeviceExtensions(VkPhysicalDevice device) {
 
         // External samplers
         VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
+
+        // VK_GOOGLE_display_timing (for setting presentation time)
+        VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
 #endif
         // MoltenVk is the only non-conformant implementation we're interested in.
 #if defined(__APPLE__)
         VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
 #endif
         VK_KHR_MULTIVIEW_EXTENSION_NAME,
+
+        // Required for VK_KHR_pipeline_binary
+        VK_KHR_PIPELINE_BINARY_EXTENSION_NAME,
 
         // Required for dynamic rendering
         VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
@@ -242,28 +344,51 @@ ExtensionSet getDeviceExtensions(VkPhysicalDevice device) {
 
         VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME,
 
+        VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
+        VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
+        VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME,
+
+        // Allows timer queries to be reset on the host with vkResetQueryPoolEXT instead of by
+        // recording vkCmdResetQueryPool. Host-side reset is preferred because Arm reported that
+        // vkCmdResetQueryPool can cause GPU bubbles, which led ANGLE to make the same switch
+        // (angleproject:6692, https://anglebug.com/42265186). On Pixel 11 (PowerVR),
+        // vkCmdResetQueryPool has also been observed to execute as a compute workload. The
+        // extension is only enabled on the device if the hostQueryReset feature is supported;
+        // otherwise VulkanQueryManager falls back to vkCmdResetQueryPool.
+        VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME,
+
+        // Allows pipelines to be restricted to either protected or unprotected command buffers.
+        // This is required to use protected memory on ARM proprietary drivers, where enabling
+        // protected memory otherwise causes excessive load/store unit activity (see b/208458772).
+        // It is only enabled on the device if protected memory is also supported.
+        VK_EXT_PIPELINE_PROTECTED_ACCESS_EXTENSION_NAME,
+
 #if FVK_ENABLED(FVK_DEBUG_SHADER_MODULE)
         VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME,
 #endif
     };
     ExtensionSet exts;
+    auto collectExtensions = [&](FixedCapacityVector<VkExtensionProperties> const& extensions) {
+        for (auto const& extension: extensions) {
+            std::string_view name { extension.extensionName };
+
+            // To workaround an Adreno bug where the extension name could be of 0 length.
+            if (name.empty()) {
+                continue;
+            }
+
+            if (setContains(TARGET_EXTS, name) ||
+                    (enableDebugUtils && name == VK_EXT_DEBUG_MARKER_EXTENSION_NAME)) {
+                setInsert(exts, name);
+            }
+        }
+    };
     // Identify supported physical device extensions
-    FixedCapacityVector<VkExtensionProperties> const extensions
-            = fvkutils::enumerate(vkEnumerateDeviceExtensionProperties, device,
-                    static_cast<const char*>(nullptr) /* pLayerName */);
-    for (auto const& extension: extensions) {
-        // The cast is to force the non-literal constructor of CString, which assumes
-        // null-terminated strings.
-        utils::CString name { (char const*) extension.extensionName };
-
-        // To workaround an Adreno bug where the extension name could be of 0 length.
-        if (name.size() == 0) {
-            continue;
-        }
-
-        if (setContains(TARGET_EXTS, name)) {
-            exts.insert(name);
-        }
+    collectExtensions(fvkutils::enumerate(vkEnumerateDeviceExtensionProperties, device,
+            static_cast<const char*>(nullptr) /* pLayerName */));
+    for (auto const& layer: enabledLayers) {
+        collectExtensions(
+                fvkutils::enumerate(vkEnumerateDeviceExtensionProperties, device, layer.c_str()));
     }
     return exts;
 }
@@ -276,24 +401,22 @@ std::tuple<ExtensionSet, ExtensionSet> pruneExtensions(VkPhysicalDevice device,
     ExtensionSet newInstExts = instExts;
     ExtensionSet newDeviceExts = deviceExts;
 
-#if FVK_ENABLED(FVK_DEBUG_DEBUG_UTILS)
     // debugUtils and debugMarkers extensions are used mutually exclusively.
     if (setContains(newInstExts, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) &&
-            setContains(newInstExts, VK_EXT_DEBUG_MARKER_EXTENSION_NAME)) {
-        newDeviceExts.erase(VK_EXT_DEBUG_MARKER_EXTENSION_NAME);
+            setContains(newDeviceExts, VK_EXT_DEBUG_MARKER_EXTENSION_NAME)) {
+        setErase(newDeviceExts, VK_EXT_DEBUG_MARKER_EXTENSION_NAME);
     }
-#endif
 
 #if FVK_ENABLED(FVK_DEBUG_VALIDATION)
     // debugMarker must also request debugReport the instance extension. So check if that's present.
-    if (setContains(newInstExts, VK_EXT_DEBUG_MARKER_EXTENSION_NAME) &&
-            !setContains(newInstExts, VK_EXT_DEBUG_MARKER_EXTENSION_NAME)) {
-        newDeviceExts.erase(VK_EXT_DEBUG_MARKER_EXTENSION_NAME);
+    if (setContains(newDeviceExts, VK_EXT_DEBUG_MARKER_EXTENSION_NAME) &&
+            !setContains(newInstExts, VK_EXT_DEBUG_REPORT_EXTENSION_NAME)) {
+        setErase(newDeviceExts, VK_EXT_DEBUG_MARKER_EXTENSION_NAME);
     }
 #endif
 
     if (driverConfig.stereoscopicType != StereoscopicType::MULTIVIEW) {
-        newDeviceExts.erase(VK_KHR_MULTIVIEW_EXTENSION_NAME);
+        setErase(newDeviceExts, VK_KHR_MULTIVIEW_EXTENSION_NAME);
     }
 
     return std::tuple(newInstExts, newDeviceExts);
@@ -311,18 +434,19 @@ FixedCapacityVector<VkQueueFamilyProperties> getPhysicalDeviceQueueFamilyPropert
     return queueFamiliesProperties;
 }
 
-uint32_t identifyGraphicsQueueFamilyIndex(VkPhysicalDevice physicalDevice, VkQueueFlags flags) {
-    const FixedCapacityVector<VkQueueFamilyProperties> queueFamiliesProperties
+uint32_t identifyQueueFamilyIndex(VkPhysicalDevice physicalDevice, VkQueueFlags flags) {
+    FixedCapacityVector<VkQueueFamilyProperties> const queueFamiliesProperties
             = getPhysicalDeviceQueueFamilyPropertiesHelper(physicalDevice);
-    uint32_t graphicsQueueFamilyIndex = INVALID_VK_INDEX;
+    uint32_t queueFamilyIndex = INVALID_VK_INDEX;
     for (uint32_t j = 0; j < queueFamiliesProperties.size(); ++j) {
         VkQueueFamilyProperties props = queueFamiliesProperties[j];
-        if (props.queueCount != 0 && props.queueFlags & flags) {
-            graphicsQueueFamilyIndex = j;
+        // All of the requested flags must be supported by the family.
+        if (props.queueCount != 0 && (props.queueFlags & flags) == flags) {
+            queueFamilyIndex = j;
             break;
         }
     }
-    return graphicsQueueFamilyIndex;
+    return queueFamilyIndex;
 }
 
 // Provide a preference ordering of device types.
@@ -346,6 +470,10 @@ VkPhysicalDevice selectPhysicalDevice(VkInstance instance,
         VulkanPlatform::Customization::GPUPreference const& gpuPreference) {
     FixedCapacityVector<VkPhysicalDevice> const physicalDevices =
             fvkutils::enumerate(vkEnumeratePhysicalDevices, instance);
+    if (physicalDevices.empty()) {
+        FVK_LOGE << "Unable to find any Vulkan physical devices.";
+        return VK_NULL_HANDLE;
+    }
     struct DeviceInfo {
         VkPhysicalDevice device = VK_NULL_HANDLE;
         VkPhysicalDeviceType deviceType = VK_PHYSICAL_DEVICE_TYPE_OTHER;
@@ -373,7 +501,7 @@ VkPhysicalDevice selectPhysicalDevice(VkInstance instance,
         // Does the device have any command queues that support graphics?
         // In theory, we should also ensure that the device supports presentation of our
         // particular VkSurface, but we don't have a VkSurface yet, so we'll skip this requirement.
-        if (identifyGraphicsQueueFamilyIndex(candidateDevice, VK_QUEUE_GRAPHICS_BIT)
+        if (identifyQueueFamilyIndex(candidateDevice, VK_QUEUE_GRAPHICS_BIT)
             == INVALID_VK_INDEX) {
             continue;
         }
@@ -427,7 +555,9 @@ VkPhysicalDevice selectPhysicalDevice(VkInstance instance,
                 return deviceTypeOrder(a.deviceType) < deviceTypeOrder(b.deviceType);
             });
     auto device = deviceList.back().device;
-    FILAMENT_CHECK_POSTCONDITION(device != VK_NULL_HANDLE) << "Unable to find suitable device.";
+    if (device == VK_NULL_HANDLE) {
+        FVK_LOGE << "Unable to find suitable device.";
+    }
     return device;
 }
 
@@ -514,26 +644,16 @@ VkQueueGlobalPriorityKHR getVkQueueGlobalPriority(
 
 using SwapChainPtr = VulkanPlatform::SwapChainPtr;
 
-struct VulkanPlatformPrivate {
-    VkInstance mInstance = VK_NULL_HANDLE;
-    VkPhysicalDevice mPhysicalDevice = VK_NULL_HANDLE;
-    VkDevice mDevice = VK_NULL_HANDLE;
-    uint32_t mGraphicsQueueFamilyIndex = INVALID_VK_INDEX;
-    uint32_t mGraphicsQueueIndex = INVALID_VK_INDEX;
-    VkQueue mGraphicsQueue = VK_NULL_HANDLE;
-    uint32_t mProtectedGraphicsQueueFamilyIndex = INVALID_VK_INDEX;
-    uint32_t mProtectedGraphicsQueueIndex = INVALID_VK_INDEX;
-    VkQueue mProtectedGraphicsQueue = VK_NULL_HANDLE;
-    VulkanContext mContext = {};
-
-    bool mSharedContext = false;
-    bool mForceXCBSwapchain = false;
-};
-
 void VulkanPlatform::terminate() {
     if (!mImpl->mSharedContext) {
-        vkDestroyDevice(mImpl->mDevice, VKALLOC);
-        vkDestroyInstance(mImpl->mInstance, VKALLOC);
+        if (mImpl->mDevice != VK_NULL_HANDLE) {
+            vkDestroyDevice(mImpl->mDevice, VKALLOC);
+            mImpl->mDevice = VK_NULL_HANDLE;
+        }
+        if (mImpl->mInstance != VK_NULL_HANDLE) {
+            vkDestroyInstance(mImpl->mInstance, VKALLOC);
+            mImpl->mInstance = VK_NULL_HANDLE;
+        }
     }
 }
 
@@ -541,7 +661,31 @@ void VulkanPlatform::terminate() {
 Driver* VulkanPlatform::createDriver(void* sharedContext,
         Platform::DriverConfig const& driverConfig) {
     // Load Vulkan entry points.
-    FILAMENT_CHECK_POSTCONDITION(bluevk::initialize()) << "BlueVK is unable to load entry points.";
+    if (!bluevk::initialize()) {
+        FVK_LOGE << "BlueVK is unable to load entry points.";
+        return nullptr;
+    }
+
+    if (vkEnumerateInstanceVersion == nullptr) {
+        FVK_LOGE << "Vulkan 1.1 loader is required (vkEnumerateInstanceVersion not found).";
+        return nullptr;
+    }
+    uint32_t instanceVersion = 0;
+    if (VkResult const result = vkEnumerateInstanceVersion(&instanceVersion);
+            result != VK_SUCCESS) {
+        FVK_LOGE << "vkEnumerateInstanceVersion failed. error=" << static_cast<int32_t>(result);
+        return nullptr;
+    }
+    int const loaderMajor = VK_VERSION_MAJOR(instanceVersion);
+    int const loaderMinor = VK_VERSION_MINOR(instanceVersion);
+    if (loaderMajor < FVK_REQUIRED_VERSION_MAJOR ||
+            (loaderMajor == FVK_REQUIRED_VERSION_MAJOR &&
+                    loaderMinor < FVK_REQUIRED_VERSION_MINOR)) {
+        FVK_LOGE << "Vulkan loader version " << loaderMajor << "." << loaderMinor
+                 << " is below required " << FVK_REQUIRED_VERSION_MAJOR << "."
+                 << FVK_REQUIRED_VERSION_MINOR << ".";
+        return nullptr;
+    }
 
     if (sharedContext) {
         VulkanSharedContext const* scontext = (VulkanSharedContext const*) sharedContext;
@@ -560,10 +704,48 @@ Driver* VulkanPlatform::createDriver(void* sharedContext,
         mImpl->mInstance = scontext->instance;
         mImpl->mPhysicalDevice = scontext->physicalDevice;
         mImpl->mDevice = scontext->logicalDevice;
-        mImpl->mGraphicsQueueFamilyIndex = scontext->graphicsQueueFamilyIndex;
-        mImpl->mGraphicsQueueIndex = scontext->graphicsQueueIndex;
+        mImpl->mGraphicsQueue.family = scontext->graphicsQueueFamilyIndex;
+        mImpl->mGraphicsQueue.index = scontext->graphicsQueueIndex;
 
         mImpl->mSharedContext = true;
+    }
+
+    // When createDriver() returns nullptr, FEngine::~FEngine() destroys mPlatform without calling
+    // terminate() (which is only called from VulkanDriver::terminate()). Destroy any owned
+    // VkInstance and clear initialized handles/fields so callers do not leak resources or observe
+    // dangling handles via getters or terminate().
+    auto cleanupOnFailure = [this]() noexcept {
+        if (!mImpl->mSharedContext && mImpl->mInstance != VK_NULL_HANDLE) {
+            vkDestroyInstance(mImpl->mInstance, VKALLOC);
+        }
+        mImpl->mDevice = VK_NULL_HANDLE;
+        mImpl->mInstance = VK_NULL_HANDLE;
+        mImpl->mPhysicalDevice = VK_NULL_HANDLE;
+        mImpl->mGraphicsQueue = {};
+        mImpl->mGraphicsQueueHandle = VK_NULL_HANDLE;
+        mImpl->mAsyncQueue = {};
+        mImpl->mAsyncQueueHandle = VK_NULL_HANDLE;
+        mImpl->mProtectedGraphicsQueue = {};
+        mImpl->mProtectedGraphicsQueueHandle = VK_NULL_HANDLE;
+        mImpl->mEnabledLayers.clear();
+        mImpl->mSharedContext = false;
+        mImpl->mForceXCBSwapchain = false;
+    };
+
+    bool enableDebugUtils = false;
+    bool enableDebugUtilsNames = false;
+    if (driverConfig.debugRegistry &&
+            driverConfig.debugRegistry->hasProperty("d.vulkan.debug_utils_names")) {
+        driverConfig.debugRegistry->getProperty("d.vulkan.debug_utils_names",
+                &enableDebugUtilsNames);
+        enableDebugUtils = enableDebugUtils || enableDebugUtilsNames;
+    }
+
+    bool enableRenderDocCapture = false;
+    if (driverConfig.debugRegistry &&
+            driverConfig.debugRegistry->hasProperty("d.vulkan.renderdoc_capture")) {
+        driverConfig.debugRegistry->getProperty("d.vulkan.renderdoc_capture",
+                &enableRenderDocCapture);
     }
 
     ExtensionSet instExts;
@@ -572,7 +754,7 @@ Driver* VulkanPlatform::createDriver(void* sharedContext,
         // This constains instance extensions that are required for the platform, which includes
         // swapchain surface extensions.
         auto const& swapchainExts = getSwapchainInstanceExtensions();
-        instExts = getInstanceExtensions(swapchainExts);
+        instExts = getInstanceExtensions(swapchainExts, enableDebugUtils);
 
 #if defined(FILAMENT_SUPPORTS_XCB) && defined(FILAMENT_SUPPORTS_XLIB)
         // For the special case where we're on linux and both xcb and xlib are "required", then we
@@ -581,19 +763,24 @@ Driver* VulkanPlatform::createDriver(void* sharedContext,
         // build where only XCB is available.
         if (setContains(swapchainExts, VK_KHR_XCB_SURFACE_EXTENSION_NAME) &&
                 setContains(swapchainExts, VK_KHR_XLIB_SURFACE_EXTENSION_NAME)) {
-            // Assume only XCB is left, then we force the XCB path in the swapchain creation.
-            mImpl->mForceXCBSwapchain = !setContains(instExts, VK_KHR_XLIB_SURFACE_EXTENSION_NAME);
-            assert_invariant(!mImpl->mForceXCBSwapchain ||
-                             setContains(instExts, VK_KHR_XCB_SURFACE_EXTENSION_NAME));
+            // If only XCB is supported (and not Xlib), force the XCB path in swapchain creation.
+            mImpl->mForceXCBSwapchain = !setContains(instExts, VK_KHR_XLIB_SURFACE_EXTENSION_NAME) &&
+                                        setContains(instExts, VK_KHR_XCB_SURFACE_EXTENSION_NAME);
         }
 #endif
 
-        instExts.merge(getRequiredInstanceExtensions());
+        for (auto const& ext: getRequiredInstanceExtensions()) {
+            setInsert(instExts, ext);
+        }
     }
     if (mImpl->mInstance == VK_NULL_HANDLE) {
-        createInstance(instExts);
+        createInstance(instExts, enableRenderDocCapture);
     }
-    assert_invariant(mImpl->mInstance != VK_NULL_HANDLE);
+    if (mImpl->mInstance == VK_NULL_HANDLE) {
+        FVK_LOGE << "Failed to create Vulkan instance.";
+        cleanupOnFailure();
+        return nullptr;
+    }
 
     bluevk::bindInstance(mImpl->mInstance);
 
@@ -605,7 +792,11 @@ Driver* VulkanPlatform::createDriver(void* sharedContext,
     if (mImpl->mPhysicalDevice == VK_NULL_HANDLE) {
         mImpl->mPhysicalDevice = selectVkPhysicalDevice(mImpl->mInstance);
     }
-    assert_invariant(mImpl->mPhysicalDevice != VK_NULL_HANDLE);
+    if (mImpl->mPhysicalDevice == VK_NULL_HANDLE) {
+        FVK_LOGE << "Failed to select Vulkan physical device.";
+        cleanupOnFailure();
+        return nullptr;
+    }
 
     printDeviceInfo(mImpl->mInstance, mImpl->mPhysicalDevice);
 
@@ -613,7 +804,8 @@ Driver* VulkanPlatform::createDriver(void* sharedContext,
     // If a shared context is not used, we will use our own provided list; otherwise, we do not
     // assume any extensions.
     if (!mImpl->mSharedContext) {
-        deviceExts = getDeviceExtensions(mImpl->mPhysicalDevice);
+        deviceExts = getDeviceExtensions(mImpl->mPhysicalDevice, enableDebugUtils,
+                mImpl->mEnabledLayers);
         auto [prunedInstExts, prunedDeviceExts] =
                 pruneExtensions(mImpl->mPhysicalDevice, driverConfig, instExts, deviceExts);
         instExts = prunedInstExts;
@@ -623,31 +815,27 @@ Driver* VulkanPlatform::createDriver(void* sharedContext,
     // Query all the supported physical device features and enable/disable any feature as needed
     queryAndSetDeviceFeatures(driverConfig, instExts, deviceExts, sharedContext);
 
+    // VK_EXT_pipeline_protected_access is only enabled on the device when it is used, i.e. when
+    // both the extension's feature and protected memory are supported.
+    if (!mImpl->mContext.mPipelineProtectedAccessSupported) {
+        setErase(deviceExts, VK_EXT_PIPELINE_PROTECTED_ACCESS_EXTENSION_NAME);
+    }
+
+    if (!mImpl->mContext.isHostQueryResetSupported()) {
+        setErase(deviceExts, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
+    }
+
+    if (!mImpl->mContext.isMaintenance5Supported() ||
+            !mImpl->mContext.isPipelineBinarySupported()) {
+        setErase(deviceExts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+        setErase(deviceExts, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+    }
+
+    mImpl->mContext.mDebugUtilsNamesEnabled =
+            mImpl->mContext.mDebugUtilsEnabled && enableDebugUtilsNames;
+    mImpl->mContext.mRenderDocCaptureEnabled = enableRenderDocCapture;
+
     VulkanContext const& context = mImpl->mContext;
-
-    // Initialize the required queues
-    if (mImpl->mGraphicsQueueFamilyIndex == INVALID_VK_INDEX) {
-        mImpl->mGraphicsQueueFamilyIndex =
-                identifyGraphicsQueueFamilyIndex(mImpl->mPhysicalDevice, VK_QUEUE_GRAPHICS_BIT);
-    }
-
-    // At this point, we should have a family index that points to a family that has > 0 queues for
-    // graphics. In which case, we will allocate one queue for all of Filament (and assumes at least
-    // one has been allocated by the client if context was shared). If the index of the target queue
-    // within the family hasn't been provided by the client, we assume it to be 0.
-    if (mImpl->mGraphicsQueueIndex == INVALID_VK_INDEX) {
-        mImpl->mGraphicsQueueIndex = 0;
-    }
-
-    if (context.mProtectedMemorySupported) {
-        mImpl->mProtectedGraphicsQueueFamilyIndex = identifyGraphicsQueueFamilyIndex(
-                mImpl->mPhysicalDevice, (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_PROTECTED_BIT));
-        // Applying the same logic to the protected queue index (Not sure about shared context and
-        // protection)
-        if (mImpl->mProtectedGraphicsQueueIndex == INVALID_VK_INDEX) {
-            mImpl->mProtectedGraphicsQueueIndex = 0;
-        }
-    }
 
     MiscDeviceFeatures requestedFeatures {};
 
@@ -665,38 +853,55 @@ Driver* VulkanPlatform::createDriver(void* sharedContext,
         requestedFeatures.gpuContextPriority = driverConfig.gpuContextPriority;
     }
 
-    if (mImpl->mDevice == VK_NULL_HANDLE) {
-        createLogicalDeviceAndQueues(deviceExts, context.mPhysicalDeviceFeatures.features,
-                context.mPhysicalDeviceVk11Features, context.mProtectedMemorySupported,
+    if (!mImpl->mSharedContext) {
+        auto queueAssignment = getQueueAssignment(
+                mImpl->mPhysicalDevice,
+                mImpl->mContext.mProtectedMemorySupported /* requestProtected */,
+                driverConfig.asynchronousMode ==
+                        AsynchronousMode::THREAD_PREFERRED /* requestAsync */);
+
+        mImpl->mGraphicsQueue = queueAssignment.graphics;
+        mImpl->mAsyncQueue = queueAssignment.async;
+        mImpl->mProtectedGraphicsQueue = queueAssignment.prtctd;
+
+        createLogicalDeviceAndQueues(
+                queueAssignment.descriptions,
+                deviceExts,
+                context.mPhysicalDeviceFeatures.features,
+                context.mPhysicalDeviceVk11Features,
                 requestedFeatures);
     }
 
-    assert_invariant(mImpl->mDevice != VK_NULL_HANDLE);
-    assert_invariant(mImpl->mGraphicsQueueFamilyIndex != INVALID_VK_INDEX);
-    assert_invariant(mImpl->mGraphicsQueueIndex != INVALID_VK_INDEX);
+    if (mImpl->mDevice == VK_NULL_HANDLE) {
+        FVK_LOGE << "Failed to create Vulkan logical device.";
+        cleanupOnFailure();
+        return nullptr;
+    }
+    assert_invariant(mImpl->mGraphicsQueue.family != INVALID_VK_INDEX);
+    assert_invariant(mImpl->mGraphicsQueue.index != INVALID_VK_INDEX);
 
-    vkGetDeviceQueue(mImpl->mDevice, mImpl->mGraphicsQueueFamilyIndex, mImpl->mGraphicsQueueIndex,
-            &mImpl->mGraphicsQueue);
-    assert_invariant(mImpl->mGraphicsQueue != VK_NULL_HANDLE);
+    vkGetDeviceQueue(mImpl->mDevice, mImpl->mGraphicsQueue.family, mImpl->mGraphicsQueue.index,
+            &mImpl->mGraphicsQueueHandle);
+    assert_invariant(mImpl->mGraphicsQueueHandle != VK_NULL_HANDLE);
 
-    if (context.mProtectedMemorySupported) {
-        assert_invariant(mImpl->mProtectedGraphicsQueueFamilyIndex != INVALID_VK_INDEX);
-        assert_invariant(mImpl->mProtectedGraphicsQueueIndex != INVALID_VK_INDEX);
+    if (mImpl->mAsyncQueue.family != INVALID_VK_INDEX) {
+        assert_invariant(mImpl->mAsyncQueue.index != INVALID_VK_INDEX);
+        vkGetDeviceQueue(mImpl->mDevice, mImpl->mAsyncQueue.family, mImpl->mAsyncQueue.index,
+            &mImpl->mAsyncQueueHandle);
+        assert_invariant(mImpl->mAsyncQueueHandle != VK_NULL_HANDLE);
+    }
+
+    if (mImpl->mProtectedGraphicsQueue.family != INVALID_VK_INDEX) {
+        assert_invariant(mImpl->mProtectedGraphicsQueue.index != INVALID_VK_INDEX);
         VkDeviceQueueInfo2 info = {
             .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
             .flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT,
-            .queueFamilyIndex = mImpl->mProtectedGraphicsQueueFamilyIndex,
-            .queueIndex = mImpl->mProtectedGraphicsQueueIndex,
+            .queueFamilyIndex = mImpl->mProtectedGraphicsQueue.family,
+            .queueIndex = mImpl->mProtectedGraphicsQueue.index,
         };
-        vkGetDeviceQueue2(mImpl->mDevice, &info, &mImpl->mProtectedGraphicsQueue);
-        assert_invariant(mImpl->mProtectedGraphicsQueue != VK_NULL_HANDLE);
+        vkGetDeviceQueue2(mImpl->mDevice, &info, &mImpl->mProtectedGraphicsQueueHandle);
+        assert_invariant(mImpl->mProtectedGraphicsQueueHandle != VK_NULL_HANDLE);
     }
-
-#ifdef NDEBUG
-    // If we are in release build, we should not have turned on debug extensions
-    FILAMENT_CHECK_POSTCONDITION(!context.mDebugUtilsSupported && !context.mDebugMarkersSupported)
-            << "Debug utils should not be enabled in release build.";
-#endif
 
 #if FVK_ENABLED(FVK_DEBUG_VALIDATION)
     printDepthFormats(mImpl->mPhysicalDevice);
@@ -745,7 +950,9 @@ VkResult VulkanPlatform::acquire(SwapChainPtr handle, ImageSyncData* outImageSyn
 }
 
 VkResult VulkanPlatform::present(SwapChainPtr handle, uint32_t index, VkSemaphore finishedDrawing) {
-    return static_cast<VulkanPlatformSwapChainBase*>(handle)->present(index, finishedDrawing);
+    auto sw = static_cast<VulkanPlatformSwapChainBase*>(handle);
+    sw->setPresentationTime(mImpl->mPresentationTime);
+    return sw->present(index, finishedDrawing);
 }
 
 bool VulkanPlatform::hasResized(SwapChainPtr handle) {
@@ -770,7 +977,7 @@ SwapChainPtr VulkanPlatform::createSwapChain(void* nativeWindow, uint64_t flags,
     bool const headless = extent.width != 0 && extent.height != 0;
     if (headless) {
         VulkanPlatformHeadlessSwapChain* swapchain = new VulkanPlatformHeadlessSwapChain(
-                mImpl->mContext, mImpl->mDevice, mImpl->mGraphicsQueue, extent, flags);
+                mImpl->mContext, mImpl->mDevice, mImpl->mGraphicsQueueHandle, extent, flags);
         return swapchain;
     }
 
@@ -787,7 +994,7 @@ SwapChainPtr VulkanPlatform::createSwapChain(void* nativeWindow, uint64_t flags,
     auto [surface, fallbackExtent] = createVkSurfaceKHR(nativeWindow, mImpl->mInstance, flags);
     // The VulkanPlatformSurfaceSwapChain now `owns` the surface.
     VulkanPlatformSurfaceSwapChain* swapchain = new VulkanPlatformSurfaceSwapChain(mImpl->mContext,
-            mImpl->mPhysicalDevice, mImpl->mDevice, mImpl->mGraphicsQueue, mImpl->mInstance,
+            mImpl->mPhysicalDevice, mImpl->mDevice, mImpl->mGraphicsQueueHandle, mImpl->mInstance,
             surface, fallbackExtent, nativeWindow, flags);
     return swapchain;
 }
@@ -819,27 +1026,43 @@ VkPhysicalDevice VulkanPlatform::getPhysicalDevice() const noexcept {
 }
 
 uint32_t VulkanPlatform::getGraphicsQueueFamilyIndex() const noexcept {
-    return mImpl->mGraphicsQueueFamilyIndex;
+    return mImpl->mGraphicsQueue.family;
 }
 
 uint32_t VulkanPlatform::getGraphicsQueueIndex() const noexcept {
-    return mImpl->mGraphicsQueueIndex;
+    return mImpl->mGraphicsQueue.index;
 }
 
 VkQueue VulkanPlatform::getGraphicsQueue() const noexcept {
-    return mImpl->mGraphicsQueue;
+    return mImpl->mGraphicsQueueHandle;
+}
+
+uint32_t VulkanPlatform::getAsyncQueueFamilyIndex() const noexcept {
+    return mImpl->mAsyncQueue.family;
+}
+
+uint32_t VulkanPlatform::getAsyncQueueIndex() const noexcept {
+    return mImpl->mAsyncQueue.index;
+}
+
+VkQueue VulkanPlatform::getAsyncQueue() const noexcept {
+    return mImpl->mAsyncQueueHandle;
 }
 
 uint32_t VulkanPlatform::getProtectedGraphicsQueueFamilyIndex() const noexcept {
-    return mImpl->mProtectedGraphicsQueueFamilyIndex;
+    return mImpl->mProtectedGraphicsQueue.family;
 }
 
 uint32_t VulkanPlatform::getProtectedGraphicsQueueIndex() const noexcept {
-    return mImpl->mProtectedGraphicsQueueIndex;
+    return mImpl->mProtectedGraphicsQueue.index;
 }
 
 VkQueue VulkanPlatform::getProtectedGraphicsQueue() const noexcept {
-    return mImpl->mProtectedGraphicsQueue;
+    return mImpl->mProtectedGraphicsQueueHandle;
+}
+
+bool VulkanPlatform::isRenderDocCaptureEnabled() const noexcept {
+    return mImpl->mContext.isRenderDocCaptureEnabled();
 }
 
 VkExternalFenceHandleTypeFlagBits VulkanPlatform::getFenceExportFlags() const noexcept {
@@ -858,26 +1081,31 @@ void VulkanPlatform::registerPipelineCachePrewarmExternalFormat(
 
 VkInstance VulkanPlatform::createVkInstance(const VkInstanceCreateInfo& createInfo) noexcept {
     VkInstance instance = VK_NULL_HANDLE;
-    VkResult result = vkCreateInstance(&createInfo, VKALLOC, &instance);
-    FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-            << "Unable to create Vulkan instance. error=" << static_cast<int32_t>(result);
+    VkResult const result = vkCreateInstance(&createInfo, VKALLOC, &instance);
+    if (result != VK_SUCCESS) {
+        FVK_LOGE << "Unable to create Vulkan instance. error=" << static_cast<int32_t>(result);
+        return VK_NULL_HANDLE;
+    }
     return instance;
 }
 
 VkPhysicalDevice VulkanPlatform::selectVkPhysicalDevice(VkInstance instance) noexcept {
     VulkanPlatform::Customization::GPUPreference const pref = getCustomization().gpu;
-    return selectPhysicalDevice(mImpl->mInstance, pref);
+    return selectPhysicalDevice(instance, pref);
 }
 
 VkDevice VulkanPlatform::createVkDevice(const VkDeviceCreateInfo& createInfo) noexcept {
     VkDevice device = VK_NULL_HANDLE;
-    VkResult result = vkCreateDevice(mImpl->mPhysicalDevice, &createInfo, VKALLOC, &device);
-    FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-            << "vkCreateDevice error=" << static_cast<int32_t>(result);
+    VkResult const result = vkCreateDevice(mImpl->mPhysicalDevice, &createInfo, VKALLOC, &device);
+    if (result != VK_SUCCESS) {
+        FVK_LOGE << "vkCreateDevice error=" << static_cast<int32_t>(result);
+        return VK_NULL_HANDLE;
+    }
     return device;
 }
 
-void VulkanPlatform::createInstance(ExtensionSet const& requiredExts) noexcept {
+void VulkanPlatform::createInstance(ExtensionSet const& requiredExts,
+        bool enableRenderdoc) noexcept {
     // Create the Vulkan instance.
     VkApplicationInfo appInfo = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -892,22 +1120,28 @@ void VulkanPlatform::createInstance(ExtensionSet const& requiredExts) noexcept {
     };
     bool validationFeaturesSupported = false;
 
-#if FVK_ENABLED(FVK_DEBUG_VALIDATION)
-    auto const enabledLayers = getEnabledLayers();
-    if (!enabledLayers.empty()) {
-        // If layers are supported, Check if VK_EXT_validation_features is supported.
-        FixedCapacityVector<VkExtensionProperties> const availableValidationExts =
-                fvkutils::enumerate(vkEnumerateInstanceExtensionProperties,
-                        "VK_LAYER_KHRONOS_validation");
-        for (auto const& extProps: availableValidationExts) {
-            if (!strcmp(extProps.extensionName, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
-                validationFeaturesSupported = true;
-                break;
-            }
+    auto const enabledLayers = getLayers(enableRenderdoc);
+    mImpl->mEnabledLayers = enabledLayers;
+    auto const enabledLayersCStr = toCStrVector(enabledLayers);
+
+    if (!enabledLayersCStr.empty()) {
+        if (setContains(enabledLayers, LAYER_VALIDATION_NAME)) {
+            // If layers are supported, Check if VK_EXT_validation_features is supported.
+            FixedCapacityVector<VkExtensionProperties> const availableValidationExts =
+                    fvkutils::enumerate(vkEnumerateInstanceExtensionProperties,
+                            "VK_LAYER_KHRONOS_validation");
+            validationFeaturesSupported =
+                    std::find_if(availableValidationExts.cbegin(), availableValidationExts.cend(),
+                            [&](VkExtensionProperties const& ext) {
+                                return strcmp(ext.extensionName,
+                                               VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME) == 0;
+                            }) != availableValidationExts.cend();
         }
-        instanceCreateInfo.enabledLayerCount = (uint32_t) enabledLayers.size();
-        instanceCreateInfo.ppEnabledLayerNames = enabledLayers.data();
-    } else {
+        instanceCreateInfo.enabledLayerCount = (uint32_t) enabledLayersCStr.size();
+        instanceCreateInfo.ppEnabledLayerNames = enabledLayersCStr.data();
+    }
+#if FVK_ENABLED(FVK_DEBUG_VALIDATION)
+    else {
 #if defined(__ANDROID__)
         FVK_LOGD << "Validation layers are not available; did you set jniLibs in your "
                  << "gradle file?";
@@ -920,34 +1154,32 @@ void VulkanPlatform::createInstance(ExtensionSet const& requiredExts) noexcept {
 
     // The Platform class can require 1 or 2 instance extensions, plus we'll request at most 6
     // instance extensions here in the common code. So that's a max of 8.
-    constexpr uint32_t MAX_INSTANCE_EXTENSION_COUNT = 8;
-    char const* ppEnabledExtensions[MAX_INSTANCE_EXTENSION_COUNT];
-    uint32_t enabledExtensionCount = 0;
+    ExtensionSet enabledExts = requiredExts;
 
     if (validationFeaturesSupported) {
-        ppEnabledExtensions[enabledExtensionCount++] = VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME;
-    }
-    // Request platform-specific extensions.
-    for (auto const& requiredExt: requiredExts) {
-        assert_invariant(enabledExtensionCount < MAX_INSTANCE_EXTENSION_COUNT);
-        ppEnabledExtensions[enabledExtensionCount++] = requiredExt.data();
+        setInsert(enabledExts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
     }
 
-    instanceCreateInfo.enabledExtensionCount = enabledExtensionCount;
-    instanceCreateInfo.ppEnabledExtensionNames = ppEnabledExtensions;
-    if (setContains(requiredExts, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
-        instanceCreateInfo.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    auto const enabledExtsCStr = toCStrVector(enabledExts);
+
+    if (!enabledExtsCStr.empty()) {
+        instanceCreateInfo.enabledExtensionCount = uint32_t(enabledExtsCStr.size());
+        instanceCreateInfo.ppEnabledExtensionNames = enabledExtsCStr.data();
+
+        if (setContains(enabledExts, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+            instanceCreateInfo.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        }
     }
 
     // Validation features
-    VkValidationFeatureEnableEXT enables[] = {
+    std::array<VkValidationFeatureEnableEXT, 2> enables = {
         VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT,
         VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT,
     };
     VkValidationFeaturesEXT features = {
         .sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT,
-        .enabledValidationFeatureCount = sizeof(enables) / sizeof(enables[0]),
-        .pEnabledValidationFeatures = enables,
+        .enabledValidationFeatureCount = enables.size(),
+        .pEnabledValidationFeatures = enables.data(),
     };
     if (validationFeaturesSupported) {
         chainStruct(&instanceCreateInfo, &features);
@@ -987,6 +1219,40 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
         chainStruct(&context.mPhysicalDeviceFeatures, &globalPriorityFeatures);
     }
 
+    if (setContains(deviceExts, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)) {
+        chainStruct(&context.mPhysicalDeviceFeatures, &context.mVertexInputDynamicStateFeatures);
+    }
+
+    if (setContains(deviceExts, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)) {
+        chainStruct(&context.mPhysicalDeviceFeatures, &context.mExtendedDynamicStateFeatures);
+    }
+
+    if (setContains(deviceExts, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME)) {
+        chainStruct(&context.mPhysicalDeviceFeatures, &context.mExtendedDynamicState2Features);
+    }
+
+    if (setContains(deviceExts, VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME)) {
+        chainStruct(&context.mPhysicalDeviceFeatures, &context.mColorWriteEnableFeatures);
+    }
+
+    if (setContains(deviceExts, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME)) {
+        chainStruct(&context.mPhysicalDeviceFeatures, &context.mHostQueryResetFeatures);
+    }
+
+    if (setContains(deviceExts, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME)) {
+        context.mPipelineBinaryFeatures = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR,
+        };
+        chainStruct(&context.mPhysicalDeviceFeatures, &context.mPipelineBinaryFeatures);
+    }
+
+    VkPhysicalDevicePipelineProtectedAccessFeaturesEXT pipelineProtectedAccessFeatures = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROTECTED_ACCESS_FEATURES_EXT,
+    };
+    if (setContains(deviceExts, VK_EXT_PIPELINE_PROTECTED_ACCESS_EXTENSION_NAME)) {
+        chainStruct(&context.mPhysicalDeviceFeatures, &pipelineProtectedAccessFeatures);
+    }
+
     if (vkGetPhysicalDeviceProperties2) {
         chainStruct(&context.mPhysicalDeviceProperties, &context.mDriverProperties);
         context.mDriverPropertiesSupported = true;
@@ -997,13 +1263,15 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
     if (vkGetPhysicalDeviceProperties2) {
         vkGetPhysicalDeviceProperties2(mImpl->mPhysicalDevice, &context.mPhysicalDeviceProperties);
     } else {
-        vkGetPhysicalDeviceProperties(mImpl->mPhysicalDevice, &context.mPhysicalDeviceProperties.properties);
+        vkGetPhysicalDeviceProperties(mImpl->mPhysicalDevice,
+                &context.mPhysicalDeviceProperties.properties);
     }
 
     if (vkGetPhysicalDeviceFeatures2) {
         vkGetPhysicalDeviceFeatures2(mImpl->mPhysicalDevice, &context.mPhysicalDeviceFeatures);
     } else {
-        vkGetPhysicalDeviceFeatures(mImpl->mPhysicalDevice, &context.mPhysicalDeviceFeatures.features);
+        vkGetPhysicalDeviceFeatures(mImpl->mPhysicalDevice,
+                &context.mPhysicalDeviceFeatures.features);
     }
 
     vkGetPhysicalDeviceMemoryProperties(mImpl->mPhysicalDevice, &context.mMemoryProperties);
@@ -1011,41 +1279,96 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
     // Store the extension support in the context
     if (sharedContext) {
         VulkanSharedContext const* scontext = (VulkanSharedContext const*) sharedContext;
-        context.mDebugUtilsSupported = scontext->debugUtilsSupported;
+        context.mDebugUtilsEnabled = scontext->debugUtilsEnabled;
         context.mDebugMarkersSupported = scontext->debugMarkersSupported;
     } else {
-        context.mDebugUtilsSupported =
-                setContains(instExts, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        context.mDebugUtilsEnabled = setContains(instExts, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         context.mDebugMarkersSupported =
                 setContains(deviceExts, VK_EXT_DEBUG_MARKER_EXTENSION_NAME);
         context.mPipelineCreationFeedbackSupported =
                 setContains(deviceExts, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
-        context.mVertexInputDynamicStateSupported =
-                setContains(deviceExts, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
         context.mGlobalPrioritySupported = globalPriorityFeatures.globalPriorityQuery == VK_TRUE;
+        context.mGoogleDisplayTimingEnabled =
+                setContains(deviceExts, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     }
 
     // Pass along relevant driver config (feature flags)
-    context.mAsyncPipelineCachePrewarmingEnabled = driverConfig.vulkanEnableAsyncPipelineCachePrewarming;
+    context.mAsyncPipelineCachePrewarmingEnabled =
+            (driverConfig.featureFlagManager ? driverConfig.featureFlagManager->features.backend.vulkan
+                                                       .enable_pipeline_cache_prewarming
+                                             : false);
     context.mParallelShaderCompileDisabled =
             (driverConfig.featureFlagManager ? driverConfig.featureFlagManager->features.backend
                                                        .disable_parallel_shader_compile
                                              : false);
-    context.mStagingBufferBypassEnabled = driverConfig.vulkanEnableStagingBufferBypass;
+    context.mStagingBufferBypassEnabled =
+            (driverConfig.featureFlagManager ? driverConfig.featureFlagManager->features.backend.vulkan
+                                                       .enable_staging_buffer_bypass
+                                             : false);
+    context.mPipelineDynamicStateEnabled =
+            (driverConfig.featureFlagManager ? driverConfig.featureFlagManager->features.backend
+                                                       .vulkan.enable_pipeline_dynamic_state
+                                             : false);
+    context.mPipelineCachePersistenceEnabled =
+            (driverConfig.featureFlagManager ? driverConfig.featureFlagManager->features.backend
+                                                       .vulkan.enable_pipeline_cache_persistence
+                                             : false);
 
-    // We know we need to allocate the protected version of the VK objects
-    context.mProtectedMemorySupported =
-            static_cast<bool>(queryProtectedMemoryFeatures.protectedMemory);
+    {
+        // http://b/208458772. ARM proprietary driver supports this protected memory extension but
+        // we are seeing excessive load/store unit activity when this extension is enabled, even if
+        // not been used. Disable this extension on older ARM platforms that don't support
+        // VK_EXT_pipeline_protected_access.
+        // http://anglebug.com/42266183
+        //
+        // http://b/381285096. On Intel platforms, we want to prevent protected
+        // queues being used as we cannot handle the teardown scenario if PXP termination occurs.
+        // http://b/512497379. We cannot handle teardown in Android on Intel either so it is left
+        // disabled there to avoid app compat issues until TODO: http://b/540469298
+        uint32_t const vendorId = context.getPhysicalDeviceVendorId();
+        bool const isARM = vendorId == 0x13B5;
+        bool const isIntel = vendorId == 0x8086;
+        bool const isMesaPanVK = context.mDriverProperties.driverID == VK_DRIVER_ID_MESA_PANVK;
+        bool const isARMProprietary = isARM && !isMesaPanVK;
+        bool const hasPipelineProtectedAccess =
+                pipelineProtectedAccessFeatures.pipelineProtectedAccess == VK_TRUE;
+
+        bool const protectedMemoryPrerequisite =
+                !sharedContext && queryProtectedMemoryFeatures.protectedMemory == VK_TRUE &&
+                (!isARMProprietary || hasPipelineProtectedAccess) && !isIntel;
+
+        // Here we try to assign the queues (family index and index) given what we know.
+        if (protectedMemoryPrerequisite) {
+            auto queueAssignment = getQueueAssignment(mImpl->mPhysicalDevice,
+                    true /* requestProtected */,
+                    driverConfig.asynchronousMode ==
+                            AsynchronousMode::THREAD_PREFERRED /* requestAsync */);
+
+            context.mProtectedMemorySupported = protectedMemoryPrerequisite &&
+                                                queueAssignment.prtctd.family != INVALID_VK_INDEX;
+        }
+        // When available, VK_EXT_pipeline_protected_access is used to mark every pipeline as either
+        // protected-only or unprotected-only, which allows the driver to avoid the overhead of
+        // supporting protected memory in pipelines that never access it.
+        context.mPipelineProtectedAccessSupported =
+                context.mProtectedMemorySupported && hasPipelineProtectedAccess;
+    }
 
     // Only enable shaderClipDistance if we are doing instanced stereoscopic rendering.
     if (driverConfig.stereoscopicType != StereoscopicType::INSTANCED) {
         context.mPhysicalDeviceFeatures.features.shaderClipDistance = VK_FALSE;
     }
 
+    if (driverConfig.debugRegistry &&
+            driverConfig.debugRegistry->hasProperty("d.vulkan.renderdoc_capture")) {
+        driverConfig.debugRegistry->getProperty("d.vulkan.renderdoc_capture",
+                &context.mRenderDocCaptureEnabled);
+    }
+
     // Check the availability of lazily allocated memory
     context.mLazilyAllocatedMemorySupported = false;
     // RenderDoc doesn't support lazy allocated memory
-    if constexpr (!FVK_RENDERDOC_CAPTURE_MODE) {
+    if (!context.mRenderDocCaptureEnabled) {
         for (uint32_t i = 0, typeCount = context.mMemoryProperties.memoryTypeCount; i < typeCount;
                 ++i) {
             VkMemoryType const type = context.mMemoryProperties.memoryTypes[i];
@@ -1065,24 +1388,103 @@ void VulkanPlatform::queryAndSetDeviceFeatures(Platform::DriverConfig const& dri
     context.mFenceExportFlags = getFenceExportFlags();
 }
 
-void VulkanPlatform::createLogicalDeviceAndQueues(const ExtensionSet& deviceExtensions,
-        VkPhysicalDeviceFeatures const& features,
-        VkPhysicalDeviceVulkan11Features const& vk11Features, bool createProtectedQueue,
-        MiscDeviceFeatures const& requestedFeatures) noexcept {
+QueueAssignment VulkanPlatform::getQueueAssignment(VkPhysicalDevice physicalDevice,
+        bool requestProtectedQueue, bool requestAsyncQueue) const {
+    FixedCapacityVector<VkQueueFamilyProperties> const queueFamiliesProperties =
+            getPhysicalDeviceQueueFamilyPropertiesHelper(physicalDevice);
+    FixedCapacityVector<QueueFamilyDescription> families(queueFamiliesProperties.size());
+    for (uint32_t j = 0; j < queueFamiliesProperties.size(); ++j) {
+        VkQueueFamilyProperties const& props = queueFamiliesProperties[j];
 
-    // Identify and select all the required queues
-    mImpl->mGraphicsQueueFamilyIndex =
-            identifyGraphicsQueueFamilyIndex(mImpl->mPhysicalDevice, VK_QUEUE_GRAPHICS_BIT);
-    assert_invariant(mImpl->mGraphicsQueueFamilyIndex != INVALID_VK_INDEX);
-    mImpl->mGraphicsQueueIndex = 0;
-
-    if (createProtectedQueue) {
-        mImpl->mProtectedGraphicsQueueFamilyIndex = identifyGraphicsQueueFamilyIndex(
-                mImpl->mPhysicalDevice, (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_PROTECTED_BIT));
-        mImpl->mProtectedGraphicsQueueIndex = 0;
+        families[j] = {
+            .count = props.queueCount,
+            .protectedUsed = 0,
+            .unprotectedUsed = 0,
+            .isGraphics = bool(props.queueFlags & VK_QUEUE_GRAPHICS_BIT),
+            .isProtected = bool(props.queueFlags & VK_QUEUE_PROTECTED_BIT),
+            .isTransfer =  bool(props.queueFlags & VK_QUEUE_TRANSFER_BIT)
+        };
     }
 
-    float queuePriority[] = { 1.0f };
+    QueueAssignment assign = {};
+
+    auto getQueueFamilyIndex = [&families](auto itr) {
+        return std::distance(families.begin(), itr);
+    };
+
+    auto useAQueue = [](FixedCapacityVector<QueueFamilyDescription>::iterator itr,
+                             bool isProtected) {
+        uint32_t index = INVALID_VK_INDEX;
+        if (isProtected) {
+            index = itr->protectedUsed++;
+        } else {
+            index = itr->unprotectedUsed++;
+        }
+        return index;
+    };
+
+    // We need to account for the following queues (all need to be distinct).
+    //  - unprotected, async queue
+    //  - protected, graphics queue
+    //  - unprotected, graphics queue
+    using QueuePredicate = bool (*)(QueueFamilyDescription const&);
+    QueuePredicate hasTransferQ = [](QueueFamilyDescription const& desc) -> bool {
+        return !desc.isGraphics && desc.isTransfer &&
+               desc.count > desc.protectedUsed + desc.unprotectedUsed;
+    };
+    QueuePredicate hasProtectedQ = [](QueueFamilyDescription const& desc) -> bool {
+        return desc.isGraphics && desc.isProtected &&
+               (desc.count > desc.protectedUsed + desc.unprotectedUsed);
+    };
+    QueuePredicate hasGraphicsQ = [](QueueFamilyDescription const& desc) -> bool {
+        return desc.isGraphics && desc.count > desc.protectedUsed + desc.unprotectedUsed;
+    };
+
+    // Graphics queue
+    {
+        auto itr = std::find_if(families.begin(), families.end(), hasGraphicsQ);
+        // We should have found a graphics queue.
+        assert_invariant(itr != families.end());
+        assign.graphics.family = getQueueFamilyIndex(itr);
+        assign.graphics.index = useAQueue(itr, false /* protected */);
+    }
+
+    if (requestProtectedQueue) {
+        auto itr = std::find_if(families.begin(), families.end(), hasProtectedQ);
+        if (itr != families.end()) {
+            assign.prtctd.family = getQueueFamilyIndex(itr);
+            assign.prtctd.index = useAQueue(itr, true /* protected */);
+        }
+    }
+
+    // Try to find an async queue.  Note that we prefer a separate transfer queue for the async
+    // work, but if it's not available, then we'd use a graphics queue if that is present.
+    if (requestAsyncQueue) {
+        for (auto testFunc: { hasTransferQ, hasGraphicsQ }) {
+            auto itr = std::find_if(families.begin(), families.end(), testFunc);
+            if (itr != families.end()) {
+                assign.async.family = getQueueFamilyIndex(itr);
+                assign.async.index = useAQueue(itr, false /* protected */);
+                break;
+            }
+        }
+    }
+
+    assign.descriptions = std::move(families);
+    return assign;
+}
+
+void VulkanPlatform::createLogicalDeviceAndQueues(
+        FixedCapacityVector<QueueFamilyDescription> const& queueFamilies,
+        ExtensionSet const& deviceExtensions,
+        VkPhysicalDeviceFeatures const& features,
+        VkPhysicalDeviceVulkan11Features const& vk11Features,
+        MiscDeviceFeatures const& requestedFeatures) noexcept {
+    VulkanContext& context = mImpl->mContext;
+
+
+    // At most 2 queues in one create info (graphics + async, or protected).
+    float queuePriority[] = { 1.0f, 1.0f };
     VkDeviceCreateInfo deviceCreateInfo = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
     };
@@ -1102,21 +1504,47 @@ void VulkanPlatform::createLogicalDeviceAndQueues(const ExtensionSet& deviceExte
         .globalPriority = getVkQueueGlobalPriority(requestedFeatures.gpuContextPriority),
     };
 
-    VkDeviceQueueCreateInfo deviceQueueCreateInfo[2] = {};
-    deviceQueueCreateInfo[0] = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .pNext = requiresGpuPriority ? &queuePriorityCreateInfo : nullptr,
-        .queueFamilyIndex = mImpl->mGraphicsQueueFamilyIndex,
-        .queueCount = 1,
-        .pQueuePriorities = &queuePriority[0],
-    };
-    // Protected queue
-    deviceQueueCreateInfo[1] = deviceQueueCreateInfo[0];
-    deviceQueueCreateInfo[1].flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT;
+    std::vector<VkDeviceQueueCreateInfo> queuesCreateInfos;
+    bool hasProtectedQueue = false;
 
-    bool const hasProtectedQueue = mImpl->mProtectedGraphicsQueueFamilyIndex != INVALID_VK_INDEX;
-    deviceCreateInfo.queueCreateInfoCount = hasProtectedQueue ? 2 : 1;
-    deviceCreateInfo.pQueueCreateInfos = deviceQueueCreateInfo;
+    for (uint32_t index = 0; index < queueFamilies.size(); ++index) {
+        auto const& family = queueFamilies[index];
+
+        // No assigned queues in this family.
+        if (family.protectedUsed + family.unprotectedUsed == 0) {
+            continue;
+        }
+
+        bool const hasProtected = family.protectedUsed > 0;
+        hasProtectedQueue = hasProtectedQueue || hasProtected;
+
+        VkDeviceQueueCreateInfo createInfo = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = index,
+            .queueCount = family.unprotectedUsed,
+            .pQueuePriorities = &queuePriority[0],
+        };
+
+        if (requiresGpuPriority) {
+            chainStruct(&createInfo, &queuePriorityCreateInfo);
+        }
+
+        if (hasProtected) {
+            // Due to VUID-VkDeviceCreateInfo-queueFamilyIndex-02802, we need to use a separate
+            // VkDeviceQueueCreateInfo.
+            VkDeviceQueueCreateInfo protectedCreateInfo = createInfo;
+            protectedCreateInfo.flags = createInfo.flags | VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT;
+            protectedCreateInfo.queueCount = family.protectedUsed;
+            queuesCreateInfos.push_back(protectedCreateInfo);
+        }
+
+        if (createInfo.queueCount > 0) {
+            queuesCreateInfos.push_back(createInfo);
+        }
+    }
+
+    deviceCreateInfo.queueCreateInfoCount = queuesCreateInfos.size();
+    deviceCreateInfo.pQueueCreateInfos = queuesCreateInfos.data();
 
     // We could simply enable all supported features, but since that may have performance
     // consequences let's just enable the features we need.
@@ -1183,6 +1611,15 @@ void VulkanPlatform::createLogicalDeviceAndQueues(const ExtensionSet& deviceExte
         chainStruct(&deviceCreateInfo, &protectedMemory);
     }
 
+    VkPhysicalDevicePipelineProtectedAccessFeaturesEXT pipelineProtectedAccess = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROTECTED_ACCESS_FEATURES_EXT,
+        .pipelineProtectedAccess = VK_TRUE,
+    };
+    if (setContains(deviceExtensions, VK_EXT_PIPELINE_PROTECTED_ACCESS_EXTENSION_NAME)) {
+        assert_invariant(hasProtectedQueue);
+        chainStruct(&deviceCreateInfo, &pipelineProtectedAccess);
+    }
+
     VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR globalPriority = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR,
         .globalPriorityQuery = VK_TRUE,
@@ -1191,7 +1628,67 @@ void VulkanPlatform::createLogicalDeviceAndQueues(const ExtensionSet& deviceExte
         chainStruct(&deviceCreateInfo, &globalPriority);
     }
 
+    if (setContains(deviceExtensions, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)) {
+        chainStruct(&deviceCreateInfo, &context.mVertexInputDynamicStateFeatures);
+    }
+
+    if (setContains(deviceExtensions, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)) {
+        chainStruct(&deviceCreateInfo, &context.mExtendedDynamicStateFeatures);
+    }
+
+    if (setContains(deviceExtensions, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME)) {
+        chainStruct(&deviceCreateInfo, &context.mExtendedDynamicState2Features);
+    }
+
+    if (setContains(deviceExtensions, VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME)) {
+        chainStruct(&deviceCreateInfo, &context.mColorWriteEnableFeatures);
+    }
+
+    if (setContains(deviceExtensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+        chainStruct(&deviceCreateInfo, &context.mMaintenance5);
+    }
+
+    // Enable pipeline binaries if supported by the device extensions
+    if (setContains(deviceExtensions, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
+        context.isPipelineBinarySupported()) {
+        chainStruct(&deviceCreateInfo, &context.mPipelineBinaryFeatures);
+    }
+
+    // Note this part of the logic can take into account input from the frontend
+    // of from the caller of the platform API, but for now just use the logic
+    // of whether the extension is present. Right now the flag is off.
+    if (false) {
+        if (context.isPipelineBinarySupported()) {
+            context.mPipelineCacheEvictionPolicy = 
+                PipelineCacheEvictionPolicy::SIZE;
+        } else {
+            context.mPipelineCacheEvictionPolicy = 
+                PipelineCacheEvictionPolicy::COUNT;
+        }
+    }
+
+    VkPhysicalDeviceHostQueryResetFeaturesEXT hostQueryReset = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES_EXT,
+        .hostQueryReset = VK_TRUE,
+    };
+    if (setContains(deviceExtensions, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME)) {
+        assert_invariant(context.isHostQueryResetSupported());
+        chainStruct(&deviceCreateInfo, &hostQueryReset);
+    }
+
     mImpl->mDevice = createVkDevice(deviceCreateInfo);
+}
+
+bool VulkanPlatform::isPresentationTimeSupported() const noexcept {
+    // VulkanPlatformSurfaceSwapChain::present() forwards the presentation time through
+    // VK_GOOGLE_display_timing, which is the only mechanism the default swapchain implementation
+    // supports. That extension is only ever requested on Android, so this is false everywhere
+    // else.
+    return mImpl->mContext.isGoogleDisplayTimingEnabled();
+}
+
+void VulkanPlatform::setPresentationTime(int64_t presentTime) noexcept {
+    mImpl->mPresentationTime = presentTime;
 }
 
 } // namespace filament::backend

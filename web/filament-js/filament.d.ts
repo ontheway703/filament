@@ -15,6 +15,21 @@
  */
 
 /*
+ * ================================================================================================
+ * WARNING: THIS FILE IS PARTIALLY AUTO-GENERATED!
+ *
+ * - Manual edits must ONLY be placed in the top (hand-written) section of this file, ABOVE the
+ *   beamsplitter marker comment near the bottom.
+ *
+ * - Do NOT append manual definitions at the end of this file! Anything placed below the
+ *   generator marker comment is automatically overwritten when running `tools/beamsplitter`.
+ *
+ * - To regenerate the generated section from filament/include/filament/Options.h:
+ *       cd tools/beamsplitter && go run .
+ * ================================================================================================
+ */
+
+/*
  * This file declares TypeScript annotations for Filament, which is implemented with an external
  * WASM library. The annotations declared in this file must match the bindings that are defined
  * in jsbindings. Note that clients are not required to use glMatrix, but we provide annotations for
@@ -127,6 +142,13 @@ export interface Renderer$ClearOptions {
     clearColor?: float4;
     clear?: boolean;
     discard?: boolean;
+}
+
+export enum Renderer$SkipFrameHint {
+    IDLE,
+    SPURIOUS,
+    DISPLAY_STUFFED,
+    RECLAIM_MEMORY,
 }
 
 export interface LightManager$ShadowOptions$Vsm {
@@ -509,6 +531,7 @@ export class RenderableManager {
     public setScreenSpaceContactShadows(instance: RenderableManager$Instance, enable: boolean): void;
     public isScreenSpaceContactShadowsEnabled(instance: RenderableManager$Instance): boolean;
     public getInstanceCount(instance: RenderableManager$Instance): number;
+    public setInstanceCount(instance: RenderableManager$Instance, instanceCount: number): void;
     public clearMaterialInstanceAt(instance: RenderableManager$Instance, primitiveIndex: number): void;
     public getBlendOrderAt(instance: RenderableManager$Instance, primitiveIndex: number): number;
     public setGlobalBlendOrderEnabledAt(instance: RenderableManager$Instance,
@@ -551,7 +574,7 @@ export class Renderer {
     public setDesiredPresentationTime(monotonicClockNs: number): void;
     public setRenderingDeadline(monotonicClockNs: number): void;
     public setVsyncTime(steadyClockTimeNano: number): void;
-    public skipFrame(vsyncSteadyClockTimeNano: number): void;
+    public skipFrame(vsyncSteadyClockTimeNano?: number, hint?: Renderer$SkipFrameHint): void;
     public shouldRenderFrame(): boolean;
     public copyFrame(dstSwapChain: SwapChain, dstViewport: float4, srcViewport: float4,
             flags: number): void;
@@ -720,6 +743,7 @@ export class View {
     public setFogOptions(options: View$FogOptions): void;
     public setVignetteOptions(options: View$VignetteOptions): void;
     public setGuardBandOptions(options: View$GuardBandOptions): void;
+    public setMotionVectorsOptions(options: View$MotionVectorsOptions): void;
     public setStereoscopicOptions(options: View$StereoscopicOptions): void;
     public setAmbientOcclusion(ambientOcclusion: View$AmbientOcclusion): void;
     public getAmbientOcclusion(): View$AmbientOcclusion;
@@ -731,6 +755,8 @@ export class View {
     public isStencilBufferEnabled(): boolean;
     public setTransparentPickingEnabled(enabled: boolean): void;
     public isTransparentPickingEnabled(): boolean;
+    public setTighterShadowCasterCullingEnabled(enabled: boolean): void;
+    public isTighterShadowCasterCullingEnabled(): boolean;
     public getViewport(): float4;
     public hasCamera(): boolean;
     public setShadowingEnabled(enabled: boolean): void;
@@ -772,7 +798,9 @@ export class TransformManager {
     public setTransform(instance: TransformManager$Instance, xform: mat4): void;
     public getTransform(instance: TransformManager$Instance): mat4;
     public getWorldTransform(instance: TransformManager$Instance): mat4;
+    /** @deprecated has no effect. */
     public openLocalTransformTransaction(): void;
+    /** @deprecated has no effect. */
     public commitLocalTransformTransaction(): void;
     public getParent(instance: TransformManager$Instance): Entity;
     public getChildren(instance: TransformManager$Instance): Vector<Entity>;
@@ -819,6 +847,7 @@ export class Engine {
     public static create(canvas: HTMLCanvasElement, options?: { backend?: Backend }): Engine;
     public static destroy(engine: Engine): void;
     public execute(): void;
+    public gc(): void;
     public createCamera(entity: Entity): Camera;
     public createMaterial(urlOrBuffer: BufferReference, options?: { uboBatching?: Material$UboBatchingMode }): Material;
     public createRenderer(): Renderer;
@@ -1370,6 +1399,14 @@ export enum Texture$InternalFormat {
     SRGB8_ALPHA8_ASTC_10x10,
     SRGB8_ALPHA8_ASTC_12x10,
     SRGB8_ALPHA8_ASTC_12x12,
+    R16,
+    R16_SNORM,
+    RG16,
+    RG16_SNORM,
+    RGB16,
+    RGB16_SNORM,
+    RGBA16,
+    RGBA16_SNORM,
 }
 
 export enum Texture$Sampler {
@@ -1494,6 +1531,335 @@ interface HeapInterface {
 }
 
 export const HEAPU8 : HeapInterface;
+
+export enum Camutils$Mode {
+    ORBIT,
+    MAP,
+    FREE_FLIGHT,
+}
+
+export enum Camutils$Fov {
+    VERTICAL,
+    HORIZONTAL,
+}
+
+export enum Camutils$Key {
+    FORWARD,
+    LEFT,
+    BACKWARD,
+    RIGHT,
+    UP,
+    DOWN,
+}
+
+export class Camutils$Bookmark {
+    public static interpolate(a: Camutils$Bookmark, b: Camutils$Bookmark, t: number): Camutils$Bookmark;
+    public static duration(a: Camutils$Bookmark, b: Camutils$Bookmark): number;
+}
+
+export class Camutils$Manipulator {
+    public setViewport(width: number, height: number): void;
+    public getLookAt(eye: float3, target: float3, up: float3): void;
+    public raycast(x: number, y: number, result: float3): boolean;
+    public getRay(x: number, y: number, origin: float3, dir: float3): void;
+    public grabBegin(x: number, y: number, strafe: boolean): void;
+    public grabUpdate(x: number, y: number): void;
+    public grabEnd(): void;
+    public keyDown(key: Camutils$Key): void;
+    public keyUp(key: Camutils$Key): void;
+    public scroll(x: number, y: number, scrolldelta: number): void;
+    public update(deltaTime: number): void;
+    public getCurrentBookmark(): Camutils$Bookmark;
+    public getHomeBookmark(): Camutils$Bookmark;
+    public jumpToBookmark(bookmark: Camutils$Bookmark): void;
+    public attach(canvas: HTMLCanvasElement): void;
+    public detach(canvas: HTMLCanvasElement): void;
+}
+
+export class Camutils$Manipulator$Builder {
+    constructor();
+    public viewport(width: number, height: number): Camutils$Manipulator$Builder;
+    public targetPosition(x: number, y: number, z: number): Camutils$Manipulator$Builder;
+    public upVector(x: number, y: number, z: number): Camutils$Manipulator$Builder;
+    public zoomSpeed(val: number): Camutils$Manipulator$Builder;
+    public orbitHomePosition(x: number, y: number, z: number): Camutils$Manipulator$Builder;
+    public orbitSpeed(x: number, y: number): Camutils$Manipulator$Builder;
+    public fovDirection(fov: Camutils$Fov): Camutils$Manipulator$Builder;
+    public fovDegrees(degrees: number): Camutils$Manipulator$Builder;
+    public farPlane(distance: number): Camutils$Manipulator$Builder;
+    public mapExtent(worldWidth: number, worldHeight: number): Camutils$Manipulator$Builder;
+    public mapMinDistance(mindist: number): Camutils$Manipulator$Builder;
+    public flightStartPosition(x: number, y: number, z: number): Camutils$Manipulator$Builder;
+    public flightStartOrientation(pitch: number, yaw: number): Camutils$Manipulator$Builder;
+    public flightMaxMoveSpeed(maxSpeed: number): Camutils$Manipulator$Builder;
+    public flightSpeedSteps(steps: number): Camutils$Manipulator$Builder;
+    public flightPanSpeed(x: number, y: number): Camutils$Manipulator$Builder;
+    public flightMoveDamping(damping: number): Camutils$Manipulator$Builder;
+    public groundPlane(a: number, b: number, c: number, d: number): Camutils$Manipulator$Builder;
+    public panning(enabled: boolean): Camutils$Manipulator$Builder;
+    public build(mode: Camutils$Mode): Camutils$Manipulator;
+}
+
+export enum viewer$ToneMapping {
+    LINEAR,
+    ACES_LEGACY,
+    ACES,
+    FILMIC,
+    AGX,
+    GENERIC,
+    PBR_NEUTRAL,
+    GT7,
+    DISPLAY_RANGE,
+}
+
+export enum viewer$CustomLut {
+    NONE,
+    NEGATIVE,
+    GRAYSCALE,
+    SEPIA,
+    TEAL_AND_ORANGE,
+}
+
+export enum AgxToneMapper$AgxLook {
+    NONE,
+    PUNCHY,
+    GOLDEN,
+}
+
+export enum AutomationEngine$ExportFormat {
+    TIFF,
+    PPM,
+}
+
+export interface GenericToneMapperSettings {
+    contrast: number;
+    midGrayIn: number;
+    midGrayOut: number;
+    hdrMax: number;
+}
+
+export interface AgxToneMapperSettings {
+    look: AgxToneMapper$AgxLook;
+}
+
+export interface ColorGradingSettings {
+    enabled: boolean;
+    linkedCurves: boolean;
+    luminanceScaling: boolean;
+    gamutMapping: boolean;
+    quality: ColorGrading$QualityLevel;
+    toneMapping: viewer$ToneMapping;
+    customLut: viewer$CustomLut;
+    agxToneMapper: AgxToneMapperSettings;
+    colorspace: any; // color::ColorSpace is not fully bound
+    genericToneMapper: GenericToneMapperSettings;
+    shadows: float4;
+    midtones: float4;
+    highlights: float4;
+    ranges: float4;
+    outRed: float3;
+    outGreen: float3;
+    outBlue: float3;
+    slope: float3;
+    offset: float3;
+    power: float3;
+    gamma: float3;
+    midPoint: float3;
+    scale: float3;
+    exposure: number;
+    nightAdaptation: number;
+    temperature: number;
+    tint: number;
+    contrast: number;
+    vibrance: number;
+    saturation: number;
+}
+
+export interface DynamicLightingSettings {
+    zLightNear: number;
+    zLightFar: number;
+}
+
+export interface FogSettings {
+    fogColorTexture: Texture | null;
+}
+
+export interface ViewSettings {
+    antiAliasing: View$AntiAliasing;
+    dithering: View$Dithering;
+    shadowType: View$ShadowType;
+    postProcessingEnabled: boolean;
+    ssao: View$AmbientOcclusionOptions;
+    screenSpaceReflections: View$ScreenSpaceReflectionsOptions;
+    bloom: View$BloomOptions;
+    dof: View$DepthOfFieldOptions;
+    dsr: View$DynamicResolutionOptions;
+    fog: View$FogOptions;
+    msaa: View$MultiSampleAntiAliasingOptions;
+    renderQuality: View$RenderQuality;
+    taa: View$TemporalAntiAliasingOptions;
+    vignette: View$VignetteOptions;
+    vsmShadowOptions: View$VsmShadowOptions;
+    guardBand: View$GuardBandOptions;
+    motionVectors: View$MotionVectorsOptions;
+    stereoscopicOptions: View$StereoscopicOptions;
+    colorGrading: ColorGradingSettings;
+    dynamicLighting: DynamicLightingSettings;
+    fogSettings: FogSettings;
+    blendMode: View$BlendMode;
+    stencilBufferEnabled: boolean;
+    visibleLayers: number;
+}
+
+export interface LightDefinition {
+    type: LightManager$Type;
+    position: float3;
+    direction: float3;
+    color: float3;
+    intensity: number;
+    falloff: number;
+    spotInner: number;
+    spotOuter: number;
+    sunHaloSize: number;
+    sunHaloFalloff: number;
+    sunAngularRadius: number;
+    castShadows: boolean;
+    shadowOptions: LightManager$ShadowOptions;
+}
+
+export interface LightSettings {
+    enableShadows: boolean;
+    enableSunlight: boolean;
+    softShadowOptions: View$SoftShadowOptions;
+    iblIntensity: number;
+    iblRotation: number;
+    sunlight: LightDefinition;
+    lights: LightDefinition[];
+}
+
+export interface CameraSettings {
+    center: float3;
+    lookAt: float3;
+    up: float3;
+    horizontalFov: number;
+    near: number;
+    far: number;
+    focalLength: number;
+    aperture: number;
+    shutterSpeed: number;
+    sensitivity: number;
+    focusDistance: number;
+    eyeOcularDistance: number;
+    eyeToeIn: number;
+    projection: Camera$Projection;
+    enabled: boolean;
+    scaling: float2;
+    shift: float2;
+}
+
+export interface AnimationSettings {
+    enabled: boolean;
+    time: number;
+    speed: number;
+}
+
+export interface RenderSettings {
+    clearOptions: Renderer$ClearOptions;
+    frameRateOptions: any;
+}
+
+export interface ViewerOptions {
+    groundShadowStrength: number;
+    groundPlaneEnabled: boolean;
+    skyboxEnabled: boolean;
+    backgroundColor: float3;
+    autoScaleEnabled: boolean;
+    autoInstancingEnabled: boolean;
+}
+
+export interface DebugOptions {
+    skipFrames: number;
+}
+
+export interface viewer$Settings {
+    view: ViewSettings;
+    lighting: LightSettings;
+    viewer: ViewerOptions;
+    camera: CameraSettings;
+    animation: AnimationSettings;
+    render: RenderSettings;
+    debug: DebugOptions;
+}
+
+export interface ViewerContent {
+    view: View;
+    renderer: Renderer;
+    materials: MaterialInstance[];
+    lightManager: LightManager;
+    scene: Scene;
+    indirectLight: IndirectLight | null;
+    sunlight: Entity;
+    assetLights: Entity[];
+}
+
+export class JsonSerializer {
+    constructor();
+    writeJson(settings: viewer$Settings): string;
+    readJson(json: string, settings: viewer$Settings): boolean;
+}
+
+export class AutomationSpec {
+    static generate(json: string): AutomationSpec | null;
+    static generateDefaultTestCases(): AutomationSpec;
+    size(): number;
+    get(index: number, out: viewer$Settings): boolean;
+    getName(index: number): string;
+    delete(): void;
+}
+
+export interface AutomationEngine$Options {
+    sleepDuration: number;
+    minFrameCount: number;
+    verbose: boolean;
+    exportScreenshots: boolean;
+    exportSettings: boolean;
+    exportFormat: AutomationEngine$ExportFormat;
+}
+
+export class AutomationEngine {
+    constructor(spec: AutomationSpec, settings: viewer$Settings);
+    static createFromJSON(json: string): AutomationEngine | null;
+    static createDefault(): AutomationEngine;
+    startRunning(): void;
+    startBatchMode(): void;
+    tick(engine: Engine, content: ViewerContent, deltaTime: number): void;
+    applySettings(engine: Engine, json: string, content: ViewerContent): void;
+    getColorGrading(engine: Engine): ColorGrading;
+    getViewerOptions(): ViewerOptions;
+    getSettings(): viewer$Settings;
+    signalBatchMode(): void;
+    stopRunning(): void;
+    terminate(): void;
+    shouldClose(): boolean;
+    getOptions(): AutomationEngine$Options;
+    setOptions(options: AutomationEngine$Options): void;
+    isRunning(): boolean;
+    currentTest(): number;
+    testCount(): number;
+    getStatusMessage(): string;
+    delete(): void;
+}
+
+export class ViewerGui {
+    constructor(engine: Engine, scene: Scene, view: View, sidebarWidth: number);
+    renderUserInterface(timeStepInSeconds: number, guiView: View, pixelRatio: number): void;
+    getSettings(): viewer$Settings;
+    mouseEvent(mouseX: number, mouseY: number, mouseButton: boolean, mouseWheelY: number, control: boolean): void;
+    keyDownEvent(keyCode: number): void;
+    keyUpEvent(keyCode: number): void;
+    keyPressEvent(charCode: number): void;
+    delete(): void;
+}
 
 // The remainder of this file is generated by beamsplitter
 
@@ -1989,6 +2355,8 @@ export enum View$TemporalAntiAliasingOptions$JitterPattern {
 
     HALTON_23_X32, // /** 32-samples of halton 2,3 */
 
+    HALTON_23_SCALED, // /** Halton 2,3 scaled by upscaling^2 in [8, 128] samples */
+
 }
 
 /**
@@ -2007,7 +2375,7 @@ export interface View$TemporalAntiAliasingOptions {
     filterWidth?: number;
     /** history feedback, between 0 (maximum temporal AA) and 1 (no temporal AA). */
     feedback?: number;
-    /** texturing lod bias (typically -1 or -2) */
+    /** texture lod bias (typically between -1.0 and 0.0) */
     lodBias?: number;
     /** post-TAA sharpen, especially useful when upscaling is true. */
     sharpness?: number;
@@ -2029,12 +2397,32 @@ export interface View$TemporalAntiAliasingOptions {
     boxClipping?: View$TemporalAntiAliasingOptions$BoxClipping;
     /** Jitter Pattern */
     jitterPattern?: View$TemporalAntiAliasingOptions$JitterPattern;
-    /** High values increases ghosting artefact, lower values increases jittering, range [0.75, 1.25] */
+    /** High values increases ghosting artefact, lower values increases jittering, range [0.6, 1.25] */
     varianceGamma?: number;
     /** adjust the feedback dynamically to reduce flickering */
     preventFlickering?: boolean;
     /** whether to apply history reprojection (debug option) */
     historyReprojection?: boolean;
+    /** relaxes history rejection under low camera motion to reduce flickering on static content */
+    motionAdaptiveHistory?: boolean;
+    /** camera motion threshold in texels above which history rejection is applied at full strength */
+    motionDeltaThreshold?: number;
+    /** minimum history clamping strength when the camera is static, in (0, 1] */
+    minBoxStrength?: number;
+    /** minimum history feedback scale when the camera is static, in (0, 1] */
+    minAlphaStrength?: number;
+    /** normalized depth threshold below which distant/sky pixels always use full history rejection */
+    skyDepthThreshold?: number;
+    /** number of frames to maintain full history rejection after camera motion stops (0 to disable) */
+    motionHoldFrames?: number;
+    /** enables depth-based disocclusion detection to reduce ghosting around moving objects */
+    depthDisocclusion?: boolean;
+    /** depth difference threshold for disocclusion detection */
+    disocclusionDepthThreshold?: number;
+    /** reduces false disocclusions on thin static geometry at a higher GPU cost */
+    disocclusionHistoryNeighborhood?: boolean;
+    /** uses a wider reconstruction filter kernel for higher sharpness at 1:1 resolution, at a higher GPU cost */
+    exactLanczosSupport?: boolean;
 }
 
 /**
@@ -2060,6 +2448,23 @@ export interface View$ScreenSpaceReflectionsOptions {
  * Currently the guard band can only be enabled or disabled.</p>
  */
 export interface View$GuardBandOptions {
+    enabled?: boolean;
+}
+
+/**
+ * Options for the motion vectors pass.
+ *
+ * Motion vectors are generated only when post-processing is enabled, stereo is disabled,
+ * the engine runs at feature level 1 or higher and the device supports RG16F render targets.
+ * They capture the rigid motion of renderables (TransformManager and InstanceBuffer transforms)
+ * and of the camera. Skinning/morphing deformation and the VIEW/DEVICE vertex domains are not
+ * captured.
+ * TAA uses motion vectors automatically when they are enabled.
+ *
+ * @see View::setMotionVectorsOptions
+ */
+export interface View$MotionVectorsOptions {
+    /** enables the motion vectors pass */
     enabled?: boolean;
 }
 
@@ -2248,330 +2653,10 @@ export interface View$StereoscopicOptions {
     enabled?: boolean;
 }
 
-export enum Camutils$Mode {
-    ORBIT,
-    MAP,
-    FREE_FLIGHT,
-}
-
-export enum Camutils$Fov {
-    VERTICAL,
-    HORIZONTAL,
-}
-
-export enum Camutils$Key {
-    FORWARD,
-    LEFT,
-    BACKWARD,
-    RIGHT,
-    UP,
-    DOWN,
-}
-
-export class Camutils$Bookmark {
-    public static interpolate(a: Camutils$Bookmark, b: Camutils$Bookmark, t: number): Camutils$Bookmark;
-    public static duration(a: Camutils$Bookmark, b: Camutils$Bookmark): number;
-}
-
-export class Camutils$Manipulator {
-    public setViewport(width: number, height: number): void;
-    public getLookAt(eye: float3, target: float3, up: float3): void;
-    public raycast(x: number, y: number, result: float3): boolean;
-    public getRay(x: number, y: number, origin: float3, dir: float3): void;
-    public grabBegin(x: number, y: number, strafe: boolean): void;
-    public grabUpdate(x: number, y: number): void;
-    public grabEnd(): void;
-    public keyDown(key: Camutils$Key): void;
-    public keyUp(key: Camutils$Key): void;
-    public scroll(x: number, y: number, scrolldelta: number): void;
-    public update(deltaTime: number): void;
-    public getCurrentBookmark(): Camutils$Bookmark;
-    public getHomeBookmark(): Camutils$Bookmark;
-    public jumpToBookmark(bookmark: Camutils$Bookmark): void;
-    public attach(canvas: HTMLCanvasElement): void;
-    public detach(canvas: HTMLCanvasElement): void;
-}
-
-export class Camutils$Manipulator$Builder {
-    constructor();
-    public viewport(width: number, height: number): Camutils$Manipulator$Builder;
-    public targetPosition(x: number, y: number, z: number): Camutils$Manipulator$Builder;
-    public upVector(x: number, y: number, z: number): Camutils$Manipulator$Builder;
-    public zoomSpeed(val: number): Camutils$Manipulator$Builder;
-    public orbitHomePosition(x: number, y: number, z: number): Camutils$Manipulator$Builder;
-    public orbitSpeed(x: number, y: number): Camutils$Manipulator$Builder;
-    public fovDirection(fov: Camutils$Fov): Camutils$Manipulator$Builder;
-    public fovDegrees(degrees: number): Camutils$Manipulator$Builder;
-    public farPlane(distance: number): Camutils$Manipulator$Builder;
-    public mapExtent(worldWidth: number, worldHeight: number): Camutils$Manipulator$Builder;
-    public mapMinDistance(mindist: number): Camutils$Manipulator$Builder;
-    public flightStartPosition(x: number, y: number, z: number): Camutils$Manipulator$Builder;
-    public flightStartOrientation(pitch: number, yaw: number): Camutils$Manipulator$Builder;
-    public flightMaxMoveSpeed(maxSpeed: number): Camutils$Manipulator$Builder;
-    public flightSpeedSteps(steps: number): Camutils$Manipulator$Builder;
-    public flightPanSpeed(x: number, y: number): Camutils$Manipulator$Builder;
-    public flightMoveDamping(damping: number): Camutils$Manipulator$Builder;
-    public groundPlane(a: number, b: number, c: number, d: number): Camutils$Manipulator$Builder;
-    public panning(enabled: boolean): Camutils$Manipulator$Builder;
-    public build(mode: Camutils$Mode): Camutils$Manipulator;
-}
-
-export enum viewer$ToneMapping {
-    LINEAR,
-    ACES_LEGACY,
-    ACES,
-    FILMIC,
-    AGX,
-    GENERIC,
-    PBR_NEUTRAL,
-    GT7,
-    DISPLAY_RANGE,
-}
-
-export enum viewer$CustomLut {
-    NONE,
-    NEGATIVE,
-    GRAYSCALE,
-    SEPIA,
-    TEAL_AND_ORANGE,
-}
-
-export enum AgxToneMapper$AgxLook {
-    NONE,
-    PUNCHY,
-    GOLDEN,
-}
-
-export enum AutomationEngine$ExportFormat {
-    TIFF,
-    PPM,
-}
-
-export interface GenericToneMapperSettings {
-    contrast: number;
-    midGrayIn: number;
-    midGrayOut: number;
-    hdrMax: number;
-}
-
-export interface AgxToneMapperSettings {
-    look: AgxToneMapper$AgxLook;
-}
-
-export interface ColorGradingSettings {
-    enabled: boolean;
-    linkedCurves: boolean;
-    luminanceScaling: boolean;
-    gamutMapping: boolean;
-    quality: ColorGrading$QualityLevel;
-    toneMapping: viewer$ToneMapping;
-    customLut: viewer$CustomLut;
-    agxToneMapper: AgxToneMapperSettings;
-    colorspace: any; // color::ColorSpace is not fully bound
-    genericToneMapper: GenericToneMapperSettings;
-    shadows: float4;
-    midtones: float4;
-    highlights: float4;
-    ranges: float4;
-    outRed: float3;
-    outGreen: float3;
-    outBlue: float3;
-    slope: float3;
-    offset: float3;
-    power: float3;
-    gamma: float3;
-    midPoint: float3;
-    scale: float3;
-    exposure: number;
-    nightAdaptation: number;
-    temperature: number;
-    tint: number;
-    contrast: number;
-    vibrance: number;
-    saturation: number;
-}
-
-export interface DynamicLightingSettings {
-    zLightNear: number;
-    zLightFar: number;
-}
-
-export interface FogSettings {
-    fogColorTexture: Texture | null;
-}
-
-export interface ViewSettings {
-    antiAliasing: View$AntiAliasing;
-    dithering: View$Dithering;
-    shadowType: View$ShadowType;
-    postProcessingEnabled: boolean;
-    ssao: View$AmbientOcclusionOptions;
-    screenSpaceReflections: View$ScreenSpaceReflectionsOptions;
-    bloom: View$BloomOptions;
-    dof: View$DepthOfFieldOptions;
-    dsr: View$DynamicResolutionOptions;
-    fog: View$FogOptions;
-    msaa: View$MultiSampleAntiAliasingOptions;
-    renderQuality: View$RenderQuality;
-    taa: View$TemporalAntiAliasingOptions;
-    vignette: View$VignetteOptions;
-    vsmShadowOptions: View$VsmShadowOptions;
-    guardBand: View$GuardBandOptions;
-    stereoscopicOptions: View$StereoscopicOptions;
-    colorGrading: ColorGradingSettings;
-    dynamicLighting: DynamicLightingSettings;
-    fogSettings: FogSettings;
-    blendMode: View$BlendMode;
-    stencilBufferEnabled: boolean;
-    visibleLayers: number;
-}
-
-export interface LightDefinition {
-    type: LightManager$Type;
-    position: float3;
-    direction: float3;
-    color: float3;
-    intensity: number;
-    falloff: number;
-    spotInner: number;
-    spotOuter: number;
-    sunHaloSize: number;
-    sunHaloFalloff: number;
-    sunAngularRadius: number;
-    castShadows: boolean;
-    shadowOptions: LightManager$ShadowOptions;
-}
-
-export interface LightSettings {
-    enableShadows: boolean;
-    enableSunlight: boolean;
-    softShadowOptions: View$SoftShadowOptions;
-    iblIntensity: number;
-    iblRotation: number;
-    sunlight: LightDefinition;
-    lights: LightDefinition[];
-}
-
-export interface CameraSettings {
-    center: float3;
-    lookAt: float3;
-    up: float3;
-    horizontalFov: number;
-    near: number;
-    far: number;
-    focalLength: number;
-    aperture: number;
-    shutterSpeed: number;
-    sensitivity: number;
-    focusDistance: number;
-    eyeOcularDistance: number;
-    eyeToeIn: number;
-    projection: Camera$Projection;
-    enabled: boolean;
-    scaling: float2;
-    shift: float2;
-}
-
-export interface AnimationSettings {
-    enabled: boolean;
-    time: number;
-    speed: number;
-}
-
-export interface RenderSettings {
-    clearOptions: Renderer$ClearOptions;
-    frameRateOptions: any;
-}
-
-export interface ViewerOptions {
-    groundShadowStrength: number;
-    groundPlaneEnabled: boolean;
-    skyboxEnabled: boolean;
-    backgroundColor: float3;
-    autoScaleEnabled: boolean;
-    autoInstancingEnabled: boolean;
-}
-
-export interface DebugOptions {
-    skipFrames: number;
-}
-
-export interface viewer$Settings {
-    view: ViewSettings;
-    lighting: LightSettings;
-    viewer: ViewerOptions;
-    camera: CameraSettings;
-    animation: AnimationSettings;
-    render: RenderSettings;
-    debug: DebugOptions;
-}
-
-export interface ViewerContent {
-    view: View;
-    renderer: Renderer;
-    materials: MaterialInstance[];
-    lightManager: LightManager;
-    scene: Scene;
-    indirectLight: IndirectLight | null;
-    sunlight: Entity;
-    assetLights: Entity[];
-}
-
-export class JsonSerializer {
-    constructor();
-    writeJson(settings: viewer$Settings): string;
-    readJson(json: string, settings: viewer$Settings): boolean;
-}
-
-export class AutomationSpec {
-    static generate(json: string): AutomationSpec | null;
-    static generateDefaultTestCases(): AutomationSpec;
-    size(): number;
-    get(index: number, out: viewer$Settings): boolean;
-    getName(index: number): string;
-    delete(): void;
-}
-
-export interface AutomationEngine$Options {
-    sleepDuration: number;
-    minFrameCount: number;
-    verbose: boolean;
-    exportScreenshots: boolean;
-    exportSettings: boolean;
-    exportFormat: AutomationEngine$ExportFormat;
-}
-
-export class AutomationEngine {
-    constructor(spec: AutomationSpec, settings: viewer$Settings);
-    static createFromJSON(json: string): AutomationEngine | null;
-    static createDefault(): AutomationEngine;
-    startRunning(): void;
-    startBatchMode(): void;
-    tick(engine: Engine, content: ViewerContent, deltaTime: number): void;
-    applySettings(engine: Engine, json: string, content: ViewerContent): void;
-    getColorGrading(engine: Engine): ColorGrading;
-    getViewerOptions(): ViewerOptions;
-    getSettings(): viewer$Settings;
-    signalBatchMode(): void;
-    stopRunning(): void;
-    terminate(): void;
-    shouldClose(): boolean;
-    getOptions(): AutomationEngine$Options;
-    setOptions(options: AutomationEngine$Options): void;
-    isRunning(): boolean;
-    currentTest(): number;
-    testCount(): number;
-    getStatusMessage(): string;
-    delete(): void;
-}
-
-export class ViewerGui {
-    constructor(engine: Engine, scene: Scene, view: View, sidebarWidth: number);
-    renderUserInterface(timeStepInSeconds: number, guiView: View, pixelRatio: number): void;
-    getSettings(): viewer$Settings;
-    mouseEvent(mouseX: number, mouseY: number, mouseButton: boolean, mouseWheelY: number, control: boolean): void;
-    keyDownEvent(keyCode: number): void;
-    keyUpEvent(keyCode: number): void;
-    keyPressEvent(charCode: number): void;
-    delete(): void;
-}
+// ================================================================================================
+// DO NOT ADD MANUAL DECLARATIONS HERE!
+//
+// Everything in this section is generated by beamsplitter and will be OVERWRITTEN on next run.
+// All manual TypeScript additions must be placed in the upper hand-written section (above the
+// beamsplitter marker comment).
+// ================================================================================================

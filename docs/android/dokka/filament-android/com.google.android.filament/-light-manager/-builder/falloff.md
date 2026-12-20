@@ -7,13 +7,13 @@ open fun [falloff](falloff.md)(radius: [Float](https://kotlinlang.org/api/latest
 
 Set the falloff distance for point lights and spot lights. 
 
- At the falloff distance, the light has no more effect on objects. 
+At the falloff distance, the light has no more effect on objects.
 
- The falloff distance essentially defines a **sphere of influence** around the light, and therefore has an impact on performance. Larger falloffs might reduce performance significantly, especially when many lights are used. 
+The falloff distance essentially defines a *sphere of influence* around the light, and therefore has an impact on performance. Larger falloffs might reduce performance significantly, especially when many lights are used.
 
- Try to avoid having a large number of light's spheres of influence overlap. 
+Try to avoid having a large number of light's spheres of influence overlap.
 
- The Light's falloff is ignored for directional lights ([DIRECTIONAL](../-type/-d-i-r-e-c-t-i-o-n-a-l/index.md) or [SUN](../-type/-s-u-n/index.md))
+The Light's falloff is ignored for directional lights (Type.DIRECTIONAL or Type.SUN)
 
 #### Return
 

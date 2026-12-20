@@ -139,6 +139,14 @@ TEST(LruCacheTest, MoveToFrontFromTail) {
 
     ASSERT_EQ(evicted.size(), 1);
     EXPECT_EQ(evicted[0], 20);
+
+    // Add 5. Should evict 3 (the new tail after 2 was evicted), proving tail pointer was updated.
+    cache.put(5, 50, releaser);
+    ASSERT_EQ(evicted.size(), 2);
+    EXPECT_EQ(evicted[1], 30);
+    EXPECT_NE(cache.get(1), nullptr);
+    EXPECT_NE(cache.get(4), nullptr);
+    EXPECT_NE(cache.get(5), nullptr);
 }
 
 TEST(LruCacheTest, MoveToFrontFromMiddle) {
@@ -176,7 +184,7 @@ TEST(LruCacheTest, CapacityOne) {
     EXPECT_EQ(*cache.get(2), 20);
 }
 
-#ifdef GTEST_HAS_DEATH_TEST
+#if !defined(NDEBUG) && defined(GTEST_HAS_DEATH_TEST)
 TEST(LruCacheTest, CapacityZero) {
     LruCache<int, int> cache("LruCacheTest", 0);
     EXPECT_EQ(cache.capacity(), 0);
@@ -219,16 +227,18 @@ TEST(LruCacheTest, Pop) {
     cache.put(1, 10, releaser);
     cache.put(2, 20, releaser);
 
-    std::optional<int> val1 = cache.pop(1);
-    EXPECT_TRUE(val1.has_value());
-    EXPECT_EQ(*val1, 10);
+    std::optional<LruCache<int, int>::Item> item1 = cache.pop(1);
+    EXPECT_TRUE(item1.has_value());
+    EXPECT_EQ(item1->key, 1);
+    EXPECT_EQ(item1->value, 10);
     EXPECT_EQ(cache.size(), 1);
     EXPECT_EQ(cache.get(1), nullptr);
     EXPECT_NE(cache.get(2), nullptr);
 
-    std::optional<int> val2 = cache.pop(2);
-    EXPECT_TRUE(val2.has_value());
-    EXPECT_EQ(*val2, 20);
+    std::optional<LruCache<int, int>::Item> item2 = cache.pop(2);
+    EXPECT_TRUE(item2.has_value());
+    EXPECT_EQ(item2->key, 2);
+    EXPECT_EQ(item2->value, 20);
     EXPECT_EQ(cache.size(), 0);
 }
 
@@ -264,5 +274,35 @@ TEST(LruCacheTest, LargeKey) {
     // Evict k2 (LRU because k1 was accessed)
     cache.put(k3, 300, [](int&&){});
 
-    EXPECT_NE(cache.get(k3), nullptr); // k3 present
+    EXPECT_EQ(cache.get(k2), nullptr); // k2 evicted
+    ASSERT_NE(cache.get(k1), nullptr); // k1 retained
+    EXPECT_EQ(*cache.get(k1), 100);
+    ASSERT_NE(cache.get(k3), nullptr); // k3 present
+    EXPECT_EQ(*cache.get(k3), 300);
+}
+
+TEST(LruCacheTest, PopReturnsStoredKey) {
+    struct TaggedKey {
+        long long id;
+        long long tag;
+        bool operator==(TaggedKey const& other) const { return id == other.id; }
+    };
+
+    struct TaggedKeyHash {
+        size_t operator()(TaggedKey const& k) const { return std::hash<long long>{}(k.id); }
+    };
+
+    // Larger than a pointer, so the backing map keys are references to Node::key.
+    static_assert(sizeof(TaggedKey) > sizeof(void*), "TaggedKey must be larger than pointer");
+    LruCache<TaggedKey, int, TaggedKeyHash> cache("LruCacheTest", 2);
+
+    cache.put(TaggedKey{ 1, 100 }, 10, [](int&&) {});
+
+    // Look the entry up with an equal, but distinct, key.
+    std::optional<LruCache<TaggedKey, int, TaggedKeyHash>::Item> item =
+            cache.pop(TaggedKey{ 1, 999 });
+    ASSERT_TRUE(item.has_value());
+    EXPECT_EQ(item->value, 10);
+    EXPECT_EQ(item->key.tag, 100);
+    EXPECT_EQ(cache.size(), 0);
 }

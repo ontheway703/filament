@@ -14,8 +14,8 @@ main
 | | |
 |---|---|
 | i | Instance of the component obtained from getInstance(). |
-| inner | inner cone angle in *radians* between 0 and pi/2 |
-| outer | outer cone angle in *radians* between inner and pi/2 |
+| inner | inner cone angle in *radians* between 0.00873 and outer |
+| outer | outer cone angle in *radians* between 0.00873 and pi/2 |
 
 #### See also
 

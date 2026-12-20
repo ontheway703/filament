@@ -23,20 +23,19 @@
 
 #include <backend/DriverApiForward.h>
 
+#include <utils/Panic.h>
+
+#include <cstdlib>
+#include <limits>
+
 namespace filament {
 
 using namespace backend;
 using namespace utils;
 
-LocalProgramCache::LocalProgramCache(LocalProgramCache const& other)
-        : mMaterial(other.mMaterial),
-          mCachedPrograms(other.mCachedPrograms.size()),
-          mSpecializationConstants((other.mMaterial != nullptr)
-                                           ? other.mMaterial->getEngine()
-                                                     .getMaterialCache()
-                                                     .getSpecializationConstantsInternPool()
-                                                     .acquire(other.mSpecializationConstants)
-                                           : SpecializationConstants()) {}
+LocalProgramCache::LocalProgramCache(LocalProgramCache const& other) {
+    *this = other;
+}
 
 LocalProgramCache& LocalProgramCache::operator=(LocalProgramCache const& other) {
     assert_invariant(mMaterial == nullptr);
@@ -44,12 +43,14 @@ LocalProgramCache& LocalProgramCache::operator=(LocalProgramCache const& other) 
     assert_invariant(mSpecializationConstants.empty());
 
     mMaterial = other.mMaterial;
+    mSlotMap = other.mSlotMap;
+    mSpecializationConstants = other.mSpecializationConstants.clone();
     if (mMaterial != nullptr) {
         mCachedPrograms = FixedCapacityVector<Handle<HwProgram>>(other.mCachedPrograms.size());
-        mSpecializationConstants = other.mMaterial->getEngine()
-                .getMaterialCache()
-                .getSpecializationConstantsInternPool()
-                .acquire(other.mSpecializationConstants);
+        // The copy releases its programs in terminate(), so it must acquire its own references.
+        mMaterial->getDefinition().acquirePrograms(mMaterial->getEngine(),
+                mCachedPrograms.as_slice(), mMaterial->getMaterialParser(),
+                mSpecializationConstants.get(), mMaterial->isDefaultMaterial());
     }
 
     return *this;
@@ -63,58 +64,33 @@ void LocalProgramCache::initializeForMaterial(FEngine& engine, FMaterial const& 
     assert_invariant(mSpecializationConstants.empty());
 
     mMaterial = &material;
+    mSlotMap = &material.getDefinition().getProgramSlotMap();
 
     mSpecializationConstants =
             engine.getMaterialCache().getSpecializationConstantsInternPool().acquire(
                     std::move(specializationConstants));
 
-    size_t cachedProgramsSize;
-    switch (material.getMaterialDomain()) {
-        case filament::MaterialDomain::SURFACE:
-            cachedProgramsSize = 1 << (VARIANT_BITS + DYNAMIC_SPEC_CONST_KEY_BITS);
-            break;
-        case filament::MaterialDomain::POST_PROCESS:
-            cachedProgramsSize = 1 << (POST_PROCESS_VARIANT_BITS + DYNAMIC_SPEC_CONST_KEY_BITS);
-            break;
-        case filament::MaterialDomain::COMPUTE:
-            cachedProgramsSize = 1;
-            break;
-    }
-    mCachedPrograms = FixedCapacityVector<Handle<HwProgram>>(cachedProgramsSize);
+    mCachedPrograms = FixedCapacityVector<Handle<HwProgram>>(mSlotMap->size());
 
     material.getDefinition().acquirePrograms(engine, mCachedPrograms.as_slice(),
-            material.getMaterialParser(), mSpecializationConstants, material.isDefaultMaterial());
-}
-
-void LocalProgramCache::initializeForMaterialInstance(FEngine& engine, FMaterial const& material) {
-    assert_invariant(mMaterial == nullptr);
-    assert_invariant(mCachedPrograms.empty());
-    assert_invariant(mSpecializationConstants.empty());
-
-    mMaterial = &material;
-    LocalProgramCache const& programs = material.getPrograms();
-
-    mSpecializationConstants =
-            engine.getMaterialCache().getSpecializationConstantsInternPool().acquire(
-                    programs.getSpecializationConstants());
-
-    mCachedPrograms =
-            FixedCapacityVector<Handle<HwProgram>>(material.getPrograms().mCachedPrograms.size());
+            material.getMaterialParser(), mSpecializationConstants.get(),
+            material.isDefaultMaterial());
 }
 
 Handle<HwProgram> LocalProgramCache::prepareProgramSlow(DriverApi& driver, Variant const variant,
-        DynamicSpecConstKey specKey, CompilerPriorityQueue const priorityQueue) const noexcept {
+        DynamicSpecConstKey const specKey, CompilerPriorityQueue const priorityQueue) const noexcept {
     assert_invariant(mMaterial != nullptr);
 
     FEngine& engine = mMaterial->getEngine();
 
     Handle<HwProgram> result;
-    CacheKey mappedKey = mapCacheEntryKey(variant, specKey);
+    CacheKey const mappedKey = mSlotMap->map(variant, specKey);
     if (mMaterial->isSharedVariant(variant)) {
         FMaterial const* defaultMaterial = engine.getDefaultMaterial();
         assert_invariant(defaultMaterial);
         LocalProgramCache const& defaultPrograms = defaultMaterial->getPrograms();
-        result = defaultPrograms.mCachedPrograms[mappedKey];
+        CacheKey const defaultMappedKey = defaultPrograms.mSlotMap->map(variant, specKey);
+        result = defaultPrograms.mCachedPrograms[defaultMappedKey];
         if (!result) {
             result = defaultPrograms.prepareProgram(driver, variant, specKey, priorityQueue);
         }
@@ -124,68 +100,67 @@ Handle<HwProgram> LocalProgramCache::prepareProgramSlow(DriverApi& driver, Varia
                 priorityQueue);
     }
 
+    // FIXME: this throws in a noexcept context
     FILAMENT_CHECK_POSTCONDITION(result)
             << "Requested variant " << variant << " with specKey "
-            << (uint32_t) specKey.key << " does not exist for material " << mMaterial->getName();
+            << uint32_t(specKey.key) << " does not exist for material " << mMaterial->getName();
 
     return mCachedPrograms[mappedKey] = result;
 }
 
-ProgramSpecialization LocalProgramCache::getProgramSpecialization(Variant variant,
-        DynamicSpecConstKey specKey) const noexcept {
+ProgramSpecialization LocalProgramCache::getProgramSpecialization(Variant const variant,
+        DynamicSpecConstKey const specKey) const noexcept {
     assert_invariant(mMaterial != nullptr);
 
     return ProgramSpecialization{
-        .materialCrc32 = mMaterial->getMaterialParser().getCrc32(),
+        .definitionId = mMaterial->getDefinition().uniqueId,
         .variant = variant,
         .specKey = specKey,
-        .specializationConstants = mSpecializationConstants,
+        .specializationConstants = mSpecializationConstants.get(),
     };
 }
 
 void LocalProgramCache::terminate(FEngine& engine) {
     assert_invariant(mMaterial != nullptr);
 
+    // We only release programs here; the material definition is released by the material.
     mMaterial->getDefinition().releasePrograms(engine, mCachedPrograms.as_slice(),
-            mMaterial->getMaterialParser(), mSpecializationConstants,
+            mMaterial->getMaterialParser(), mSpecializationConstants.get(),
             mMaterial->isDefaultMaterial());
-    engine.getMaterialCache().releaseMaterial(engine, mMaterial->getDefinition());
-    engine.getMaterialCache().getSpecializationConstantsInternPool().release(
-            mSpecializationConstants);
 }
 
 void LocalProgramCache::clear(FEngine& engine) {
     assert_invariant(mMaterial != nullptr);
 
     mMaterial->getDefinition().releasePrograms(engine, mCachedPrograms.as_slice(),
-            mMaterial->getMaterialParser(), mSpecializationConstants,
+            mMaterial->getMaterialParser(), mSpecializationConstants.get(),
             mMaterial->isDefaultMaterial());
 }
 
-Variant LocalProgramCache::filterVariantForGetProgram(Variant variant) const noexcept {
+void LocalProgramCache::filterForGetProgram(DynamicSpecConstKey& specKey) const noexcept {
     if (UTILS_UNLIKELY(mMaterial->getEngine().features.material.enable_fog_as_postprocess)) {
         // if the fog as post-process feature is enabled, we need to proceed "as-if" the material
-        // didn't have the FOG variant bit.
+        // didn't have fog enabled.
         if (mMaterial->getMaterialDomain() == MaterialDomain::SURFACE) {
             BlendingMode const blendingMode = mMaterial->getBlendingMode();
             bool const hasScreenSpaceRefraction =
                     mMaterial->getRefractionMode() == RefractionMode::SCREEN_SPACE;
-            bool const isBlendingCommand = !hasScreenSpaceRefraction &&
+            bool const isBlendingCommand =
+                    !hasScreenSpaceRefraction &&
                     (blendingMode != BlendingMode::OPAQUE && blendingMode != BlendingMode::MASKED);
             if (!isBlendingCommand) {
-                variant.setFog(false);
+                specKey.setFog(false);
             }
         }
     }
-    return variant;
 }
 
-Program::SpecializationConstant LocalProgramCache::getConstantImpl(uint32_t id) const noexcept {
-    return mSpecializationConstants[id];
+Program::SpecializationConstant LocalProgramCache::getConstantImpl(uint32_t const id) const noexcept {
+    return mSpecializationConstants.get()[id];
 }
 
 Program::SpecializationConstant LocalProgramCache::getConstantImpl(
-        std::string_view name) const noexcept {
+        std::string_view const name) const noexcept {
     assert_invariant(mMaterial != nullptr);
 
     auto const& constants = mMaterial->getDefinition().specializationConstantsNameToIndex;
@@ -201,7 +176,7 @@ void LocalProgramCache::setConstants(
     assert_invariant(mMaterial != nullptr);
 
     auto newSpecializationConstants =
-            FixedCapacityVector<Program::SpecializationConstant>(mSpecializationConstants);
+            FixedCapacityVector<Program::SpecializationConstant>(mSpecializationConstants.get());
 
     bool hasChanged = false;
     for (const auto& [id, value] : constants) {
@@ -222,7 +197,7 @@ void LocalProgramCache::setConstants(
     assert_invariant(mMaterial != nullptr);
 
     auto newSpecializationConstants =
-            FixedCapacityVector<Program::SpecializationConstant>(mSpecializationConstants);
+            FixedCapacityVector<Program::SpecializationConstant>(mSpecializationConstants.get());
 
     bool hasChanged = false;
     for (const auto& [name, value] : constants) {
@@ -260,13 +235,12 @@ void LocalProgramCache::setConstantsImpl(
 
     // Release old resources...
     definition.releasePrograms(engine, mCachedPrograms.as_slice(), materialParser,
-            mSpecializationConstants, isDefaultMaterial);
-    internPool.release(mSpecializationConstants);
+            mSpecializationConstants.get(), isDefaultMaterial);
 
     // Then acquire new ones.
     mSpecializationConstants = internPool.acquire(std::move(constants));
     definition.acquirePrograms(engine, mCachedPrograms.as_slice(), materialParser,
-            mSpecializationConstants, isDefaultMaterial);
+            mSpecializationConstants.get(), isDefaultMaterial);
 }
 
 template int32_t LocalProgramCache::getConstant<int32_t>(uint32_t id) const noexcept;

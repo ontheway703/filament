@@ -14,9 +14,14 @@
  * limitations under the License.
  */
 
+#ifndef GLTFIO_EXT_TANGENTSJOB_H
+#define GLTFIO_EXT_TANGENTSJOB_H
+
 #include <math/vec4.h>
 
 #include <cgltf.h>
+
+#include <cstdint>
 
 namespace filament {
 
@@ -71,3 +76,5 @@ struct TangentsJob {
 };
 
 } // namespace filament::gltfio_ext
+
+#endif // GLTFIO_EXT_TANGENTSJOB_H

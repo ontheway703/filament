@@ -14,9 +14,10 @@
  * limitations under the License.
  */
 
-#include "private/filament/Variant.h"
+#include "SmolvUtils.h"
 
 #include <private/filament/LineDictionaryUtils.h>
+#include <private/filament/Variant.h>
 
 #include <filament/MaterialChunkType.h>
 
@@ -24,11 +25,13 @@
 #include <filaflat/MaterialChunk.h>
 
 #include <utils/compiler.h>
-#include <utils/debug.h>
 #include <utils/Invocable.h>
 #include <utils/Log.h>
 
 #include <charconv>
+#if defined (FILAMENT_DRIVER_SUPPORTS_VULKAN)
+#include <smolv.h>
+#endif
 
 #include <string_view>
 #include <vector>
@@ -284,7 +287,10 @@ bool MaterialChunk::getTextShader(Unflattener unflattener,
 
     // Write the terminating null character.
     shaderContent[cursor++] = 0;
-    assert_invariant(cursor == shaderSize);
+    // A short body leaves stale bytes from the previous shader in this reused buffer.
+    if (UTILS_UNLIKELY(cursor != shaderSize)) {
+        return false;
+    }
 
     return true;
 }
@@ -307,7 +313,24 @@ bool MaterialChunk::getBinaryShader(BlobDictionary const& dictionary,
         return false;
     }
 
-    shaderContent = dictionary[pos->second];
+    ShaderContentView const slice = dictionary[pos->second];
+    if (mMaterialTag == filamat::ChunkType::MaterialSpirv) {
+#if defined (FILAMENT_DRIVER_SUPPORTS_VULKAN)
+        size_t const spirvSize = getBoundedSmolvDecodedSize(slice.data(), slice.size());
+        if (spirvSize == 0) {
+            return false;
+        }
+        shaderContent = ShaderContent(spirvSize);
+        return smolv::Decode(slice.data(), slice.size(), shaderContent.data(), spirvSize);
+#else
+        return false;
+#endif
+    }
+
+    shaderContent = ShaderContent(slice.size());
+    if (!slice.empty()) {
+        memcpy(shaderContent.data(), slice.data(), slice.size());
+    }
     return true;
 }
 

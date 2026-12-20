@@ -25,6 +25,11 @@ endif()
 # The following setting is required because we disable RTTI.
 set(COPTS "${COPTS} -DEMSCRIPTEN_HAS_UNBOUND_TYPE_NAMES=0")
 
+# emcc selects the libembind variant at link time based on -fno-rtti. Without it, the RTTI variant
+# is linked, which registers builtin types (bool, int, ...) under typeid-based IDs that do not match
+# the IDs used by our -fno-rtti bindings, leaving them unbound at runtime.
+set(LOPTS "${LOPTS} -fno-rtti")
+
 # Uncomment the following line to check for leaks
 # set(LOPTS "${LOPTS} --memoryprofiler")
 
@@ -39,9 +44,6 @@ set(LOPTS "${LOPTS} -s FULL_ES3")
 set(LOPTS "${LOPTS} -s MIN_WEBGL_VERSION=2")
 set(LOPTS "${LOPTS} -s MAX_WEBGL_VERSION=2")
 
-if (FILAMENT_SUPPORTS_WEBGPU)
-    set(LOPTS "${LOPTS} --use-port=emdawnwebgpu")
-endif()
 
 foreach (JS_FILENAME ${EXTERN_POSTJS_SRC})
   set(LOPTS "${LOPTS} --extern-post-js ${JS_FILENAME}")

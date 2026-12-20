@@ -94,6 +94,8 @@
 #include <materials/uberarchive.h>
 #include <stb_image.h>
 
+#include <chrono>
+
 // Avoid warnings for deprecated Filament APIs.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -350,7 +352,18 @@ value_object<filament::Engine::Config>("Engine$Config")
     .field("assertNativeWindowIsValid", &filament::Engine::Config::assertNativeWindowIsValid)
     .field("gpuContextPriority", &filament::Engine::Config::gpuContextPriority)
     .field("sharedUboInitialSizeInBytes", &filament::Engine::Config::sharedUboInitialSizeInBytes)
-    .field("asynchronousMode", &filament::Engine::Config::asynchronousMode);
+    .field("asynchronousMode", &filament::Engine::Config::asynchronousMode)
+    .field("asynchronousFrameBudgetMs",
+            +[](filament::Engine::Config const& config) {
+                return std::chrono::duration<double, std::milli>(
+                        config.asynchronousFrameBudget).count();
+            },
+            +[](filament::Engine::Config& config, double const ms) {
+                config.asynchronousFrameBudget = std::chrono::duration_cast<
+                        std::chrono::nanoseconds>(std::chrono::duration<double, std::milli>(ms));
+            })
+    .field("enableMultipleDirectionalLights",
+            &filament::Engine::Config::enableMultipleDirectionalLights);
 
 value_object<filament::Renderer::ClearOptions>("Renderer$ClearOptions")
     .field("clearColor", &filament::Renderer::ClearOptions::clearColor)
@@ -500,6 +513,8 @@ class_<Engine>("Engine")
 
     .function("unprotected", &Engine::unprotected)
 
+    .function("gc", &Engine::gc)
+
     .function("enableAccurateTranslations", &Engine::enableAccurateTranslations)
 
     .function("setAutomaticInstancingEnabled", &Engine::setAutomaticInstancingEnabled)
@@ -621,7 +636,9 @@ class_<Engine>("Engine")
             allow_raw_pointers())
     /// getCameraComponent ::method::
     /// ::retval:: an instance of [Camera]
-    .function("getCameraComponent", &Engine::getCameraComponent, allow_raw_pointers())
+    .function("getCameraComponent",
+            select_overload<Camera*(utils::Entity entity)>(&Engine::getCameraComponent),
+            allow_raw_pointers())
     /// destroyCameraComponent ::method::
     /// camera ::argument:: an [Entity] with a camera component
     .function("destroyCameraComponent", (void (*)(Engine*, utils::Entity)) []
@@ -798,7 +815,15 @@ class_<Renderer>("Renderer")
     .function("setDesiredPresentationTime", select_overload<void(int64_t)>(&Renderer::setDesiredPresentationTime))
     .function("setRenderingDeadline", select_overload<void(int64_t)>(&Renderer::setRenderingDeadline))
     .function("setVsyncTime", &Renderer::setVsyncTime)
-    .function("skipFrame", &Renderer::skipFrame)
+    .function("skipFrame", EMBIND_LAMBDA(void, (Renderer* self), {
+        self->skipFrame();
+    }), allow_raw_pointers())
+    .function("skipFrame", EMBIND_LAMBDA(void, (Renderer* self, uint64_t vsyncSteadyClockTimeNano), {
+        self->skipFrame(vsyncSteadyClockTimeNano);
+    }), allow_raw_pointers())
+    .function("skipFrame", EMBIND_LAMBDA(void, (Renderer* self, uint64_t vsyncSteadyClockTimeNano, Renderer::SkipFrameHint hint), {
+        self->skipFrame(vsyncSteadyClockTimeNano, hint);
+    }), allow_raw_pointers())
     .function("shouldRenderFrame", &Renderer::shouldRenderFrame)
     .function("beginFrame", EMBIND_LAMBDA(bool, (Renderer* self, SwapChain* swapChain), {
         return self->beginFrame(swapChain);
@@ -898,6 +923,8 @@ class_<View>("View")
     .function("_setScreenSpaceReflectionsOptions", &View::setScreenSpaceReflectionsOptions)
     .function("_setBloomOptions", &View::setBloomOptions)
     .function("setShadowingEnabled", &View::setShadowingEnabled)
+    .function("setTighterShadowCasterCullingEnabled", &View::setTighterShadowCasterCullingEnabled)
+    .function("isTighterShadowCasterCullingEnabled", &View::isTighterShadowCasterCullingEnabled)
     .function("isShadowingEnabled", &View::isShadowingEnabled)
     .function("setShadowType", &View::setShadowType)
     .function("getShadowType", &View::getShadowType)
@@ -916,6 +943,7 @@ class_<View>("View")
     .function("_setFogOptions", &View::setFogOptions)
     .function("_setVignetteOptions", &View::setVignetteOptions)
     .function("_setGuardBandOptions", &View::setGuardBandOptions)
+    .function("_setMotionVectorsOptions", &View::setMotionVectorsOptions)
     .function("_setStereoscopicOptions", &View::setStereoscopicOptions)
     .function("setAmbientOcclusion", &View::setAmbientOcclusion)
     .function("getAmbientOcclusion", &View::getAmbientOcclusion)
@@ -1412,6 +1440,7 @@ class_<RenderableManager>("RenderableManager")
     .function("getAxisAlignedBoundingBox", &RenderableManager::getAxisAlignedBoundingBox)
     .function("getPrimitiveCount", &RenderableManager::getPrimitiveCount)
     .function("getInstanceCount", &RenderableManager::getInstanceCount)
+    .function("setInstanceCount", &RenderableManager::setInstanceCount)
     .function("setMaterialInstanceAt", &RenderableManager::setMaterialInstanceAt,
             allow_raw_pointers())
     .function("clearMaterialInstanceAt", &RenderableManager::clearMaterialInstanceAt)
@@ -1907,7 +1936,7 @@ class_<Texture>("Texture")
     .class_function("isTextureSwizzleSupported", (bool (*)(Engine*)) [] (Engine* engine) {
         return Texture::isTextureSwizzleSupported(*engine);
     }, allow_raw_pointers())
-    .function("generateMipmaps", &Texture::generateMipmaps)
+    .function("generateMipmaps", select_overload<void(Engine&)>(&Texture::generateMipmaps))
     .function("_setImage", EMBIND_LAMBDA(void, (Texture* self,
             Engine* engine, uint8_t level, PixelBufferDescriptor pbd), {
         self->setImage(*engine, level, std::move(*pbd.pbd));
@@ -2545,7 +2574,7 @@ class_<AssetLoader>("gltfio$AssetLoader")
     .function("_createInstancedAsset", EMBIND_LAMBDA(FilamentAsset*,
             (AssetLoader* self, BufferDescriptor buffer, int numInstances), {
         // Ignore the returned instances, they can be extracted from the asset.
-        std::vector<FilamentInstance*> instances;
+        std::vector<FilamentInstance*> instances(numInstances);
         return self->createInstancedAsset((const uint8_t*) buffer.bd->buffer,
                 buffer.bd->size, instances.data(), numInstances);
     }), allow_raw_pointers())
@@ -2559,7 +2588,7 @@ class_<AssetLoader>("gltfio$AssetLoader")
     // components, material instances, vertex buffers, index buffers, and textures.
     // asset ::argument:: the Filament asset created using AssetLoader
     .function("destroyAsset", &AssetLoader::destroyAsset, allow_raw_pointers())
-    
+
     // gc ::method::
     // Performs a Garbage Collection sweep over all internal component managers.
     .function("gc", &AssetLoader::gc, allow_raw_pointers());
@@ -2678,6 +2707,7 @@ value_object<ViewSettings>("ViewSettings")
     .field("vignette", &ViewSettings::vignette)
     .field("vsmShadowOptions", &ViewSettings::vsmShadowOptions)
     .field("guardBand", &ViewSettings::guardBand)
+    .field("motionVectors", &ViewSettings::motionVectors)
     .field("stereoscopicOptions", &ViewSettings::stereoscopicOptions)
     .field("colorGrading", &ViewSettings::colorGrading)
     .field("dynamicLighting", &ViewSettings::dynamicLighting)

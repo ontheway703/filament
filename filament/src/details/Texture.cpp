@@ -45,6 +45,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -78,7 +79,6 @@ struct Texture::BuilderDetails {
     Sampler mTarget = Sampler::SAMPLER_2D;
     InternalFormat mFormat = InternalFormat::RGBA8;
     Usage mUsage = Usage::NONE;
-    bool mHasBlitSrc = false;
     bool mTextureIsSwizzled = false;
     bool mExternal = false;
     bool mAsynchronous = false;
@@ -86,8 +86,75 @@ struct Texture::BuilderDetails {
            Swizzle::CHANNEL_0, Swizzle::CHANNEL_1,
            Swizzle::CHANNEL_2, Swizzle::CHANNEL_3 };
     CallbackHandler* mAsyncCreationHandler = nullptr;
-    std::function<void(Texture* UTILS_NONNULL, void* UTILS_NULLABLE)> mAsyncCreationCallback;
+    Texture::AsyncCompletionCallback mAsyncCreationCallback;
     void* mAsyncCreationUserData = nullptr;
+
+    struct ResolvedParams {
+        Usage usage;
+        uint8_t levels;
+        bool external;
+        bool hasBlitSrc;
+    };
+
+    ResolvedParams resolve(FEngine& engine) const noexcept {
+        // SAMPLER_EXTERNAL implies external textures.
+        bool const external =
+                mExternal || (mTarget == SamplerType::SAMPLER_EXTERNAL);
+
+        uint8_t maxLevelCount = 1;
+        switch (mTarget) {
+            case SamplerType::SAMPLER_2D:
+            case SamplerType::SAMPLER_2D_ARRAY:
+            case SamplerType::SAMPLER_CUBEMAP:
+            case SamplerType::SAMPLER_CUBEMAP_ARRAY:
+                maxLevelCount = FTexture::maxLevelCount(mWidth, mHeight);
+                break;
+            case SamplerType::SAMPLER_3D:
+                maxLevelCount = FTexture::maxLevelCount(std::max(
+                        { mWidth, mHeight, mDepth }));
+                break;
+            case SamplerType::SAMPLER_EXTERNAL:
+                // external samplers can't mipmap
+                maxLevelCount = 1;
+                break;
+        }
+        uint8_t const levels = std::min(mLevels, maxLevelCount);
+
+        Usage usage = mUsage;
+        if (usage == TextureUsage::NONE) {
+            usage = external ? TextureUsage::SAMPLEABLE : TextureUsage::DEFAULT;
+        }
+
+        auto const& featureFlags = engine.features.engine.debug;
+
+        bool const formatGenMipmappable =
+                engine.getDriverApi().isTextureFormatMipmappable(mFormat);
+        // TODO: This exists for backwards compatibility, but should remove when safe.
+        if (UTILS_UNLIKELY(!featureFlags.assert_texture_can_generate_mipmap &&
+                // Guess whether GEN_MIPMAPPABLE should be added or not based the following criteria.
+                (formatGenMipmappable &&
+                        levels > 1 &&
+                        (mWidth > 1 || mHeight > 1) &&
+                        !external))) {
+            usage |= TextureUsage::GEN_MIPMAPPABLE;
+        }
+
+        // TODO: remove in a future filament release.
+        // Clients might not have known that textures that are read need to have BLIT_SRC as usages.
+        // For now, we workaround the issue by making sure any color attachment can be the source of
+        // a copy for readPixels().
+        bool const hasBlitSrc = any(usage & TextureUsage::BLIT_SRC);
+        if (UTILS_UNLIKELY(!hasBlitSrc && any(usage & TextureUsage::COLOR_ATTACHMENT))) {
+            usage |= TextureUsage::BLIT_SRC;
+        }
+
+        return {
+            .usage = usage,
+            .levels = levels,
+            .external = external,
+            .hasBlitSrc = hasBlitSrc,
+        };
+    }
 };
 
 using BuilderType = Texture;
@@ -164,6 +231,10 @@ Texture::Builder& Texture::Builder::name(StaticString const& name) noexcept {
     return BuilderNameMixin::name(name);
 }
 
+Texture::Builder& Texture::Builder::name(utils::ImmutableCString const& name) noexcept {
+    return BuilderNameMixin::name(name);
+}
+
 Texture::Builder& Texture::Builder::async(
         CallbackHandler* handler,
         AsyncCompletionCallback callback,
@@ -175,7 +246,7 @@ Texture::Builder& Texture::Builder::async(
     return *this;
 }
 
-Texture* Texture::Builder::build(Engine& engine) {
+Texture* Texture::Builder::build(Engine& engine) const {
     if (mImpl->mTarget != SamplerType::SAMPLER_EXTERNAL) {
         FILAMENT_CHECK_PRECONDITION(Texture::isTextureFormatSupported(engine, mImpl->mFormat))
                 << "Texture format " << uint16_t(mImpl->mFormat)
@@ -235,65 +306,12 @@ Texture* Texture::Builder::build(Engine& engine) {
             << "SamplerType " << uint8_t(mImpl->mTarget) << " not support at feature level "
             << uint8_t(engine.getActiveFeatureLevel());
 
-    // SAMPLER_EXTERNAL implies external textures.
-    if (mImpl->mTarget == SamplerType::SAMPLER_EXTERNAL) {
-        mImpl->mExternal = true;
-    }
+    auto const resolved = mImpl->resolve(downcast(engine));
 
-    uint8_t maxLevelCount;
-    switch (mImpl->mTarget) {
-        case SamplerType::SAMPLER_2D:
-        case SamplerType::SAMPLER_2D_ARRAY:
-        case SamplerType::SAMPLER_CUBEMAP:
-        case SamplerType::SAMPLER_CUBEMAP_ARRAY:
-            maxLevelCount = FTexture::maxLevelCount(mImpl->mWidth, mImpl->mHeight);
-            break;
-        case SamplerType::SAMPLER_3D:
-            maxLevelCount = FTexture::maxLevelCount(std::max(
-                    { mImpl->mWidth, mImpl->mHeight, mImpl->mDepth }));
-            break;
-        case SamplerType::SAMPLER_EXTERNAL:
-            // external samplers can't mipmap
-            maxLevelCount = 1;
-            break;
-    }
-    mImpl->mLevels = std::min(mImpl->mLevels, maxLevelCount);
-
-    if (mImpl->mUsage == TextureUsage::NONE) {
-        mImpl->mUsage = TextureUsage::DEFAULT;
-        if (mImpl->mExternal) {
-            // external textures can't be uploadable
-            mImpl->mUsage = TextureUsage::SAMPLEABLE;
-        }
-    }
-
-    auto const& featureFlags = downcast(engine).features.engine.debug;
-
-    bool const formatGenMipmappable =
-            downcast(engine).getDriverApi().isTextureFormatMipmappable(mImpl->mFormat);
-    // TODO: This exists for backwards compatibility, but should remove when safe.
-    if (!featureFlags.assert_texture_can_generate_mipmap &&
-            // Guess whether GEN_MIPMAPPABLE should be added or not based the following criteria.
-            (formatGenMipmappable &&
-                    mImpl->mLevels > 1 &&
-                    (mImpl->mWidth > 1 || mImpl->mHeight > 1) &&
-                    !mImpl->mExternal)) {
-        mImpl->mUsage |= TextureUsage::GEN_MIPMAPPABLE;
-    }
-
-    // TODO: remove in a future filament release.
-    // Clients might not have known that textures that are read need to have BLIT_SRC as usages. For
-    // now, we workaround the issue by making sure any color attachment can be the source of a copy
-    // for readPixels().
-    mImpl->mHasBlitSrc = any(mImpl->mUsage & TextureUsage::BLIT_SRC);
-    if (!mImpl->mHasBlitSrc && any(mImpl->mUsage & TextureUsage::COLOR_ATTACHMENT)) {
-        mImpl->mUsage |= TextureUsage::BLIT_SRC;
-    }
-
-    const bool sampleable = bool(mImpl->mUsage & TextureUsage::SAMPLEABLE);
+    const bool sampleable = bool(resolved.usage & TextureUsage::SAMPLEABLE);
     const bool swizzled = mImpl->mTextureIsSwizzled;
     const bool imported = mImpl->mImportedId;
-    const bool external = mImpl->mExternal;
+    const bool external = resolved.external;
     const bool asynchronous = mImpl->mAsynchronous;
 
     #if defined(__EMSCRIPTEN__)
@@ -320,20 +338,22 @@ Texture* Texture::Builder::build(Engine& engine) {
 FTexture::FTexture(FEngine& engine, const Builder& builder)
     : mHasBlitSrc(false),
       mExternal(false) {
+    auto const resolved = builder->resolve(engine);
+
     FEngine::DriverApi& driver = engine.getDriverApi();
     mDriver = &driver; // this is unfortunately needed for getHwHandleForSampling()
     mWidth  = static_cast<uint32_t>(builder->mWidth);
     mHeight = static_cast<uint32_t>(builder->mHeight);
     mDepth  = static_cast<uint32_t>(builder->mDepth);
     mFormat = builder->mFormat;
-    mUsage = builder->mUsage;
+    mUsage = resolved.usage;
     mTarget = builder->mTarget;
-    mLevelCount = builder->mLevels;
+    mLevelCount = resolved.levels;
     mSampleCount = builder->mSamples;
     mSwizzle = builder->mSwizzle;
     mTextureIsSwizzled = builder->mTextureIsSwizzled;
-    mHasBlitSrc = builder->mHasBlitSrc;
-    mExternal = builder->mExternal;
+    mHasBlitSrc = resolved.hasBlitSrc;
+    mExternal = resolved.external;
     mTextureType = backend::getTextureType(mFormat);
 
     bool const isImported = builder->mImportedId != 0;
@@ -341,7 +361,7 @@ FTexture::FTexture(FEngine& engine, const Builder& builder)
         // mHandle and mHandleForSampling will be created in setExternalImage()
         // If this Texture is used for sampling before setExternalImage() is called,
         // we'll lazily create a 1x1 placeholder texture.
-        mCreationComplete.store(true, std::memory_order_relaxed);
+        mCreationState.setCreated();
         return;
     }
 
@@ -359,10 +379,8 @@ FTexture::FTexture(FEngine& engine, const Builder& builder)
                 /* userCallback */ std::move(copiedCompletionCallback),
                 /* userParam1 */ this,
                 /* userParam2 */ builder->mAsyncCreationUserData,
-                /* onCountdownComplete */ [this]() {
-                    // `std::memory_order_relaxed` should be sufficient because no other variables
-                    // need to be visible to other threads in a strict sequence.
-                    mCreationComplete.store(true, std::memory_order_relaxed);
+                /* onCountdownComplete */ [this](backend::AsyncCallStatus const status) {
+                    mCreationState.settle(status);
                 },
                 /* driver */ &engine.getDriver());
 
@@ -407,7 +425,7 @@ FTexture::FTexture(FEngine& engine, const Builder& builder)
         // In regular (non-asynchronous) mode, we know creation is complete as soon as all
         // creation-relevant API calls are recorded into the command stream, because subsequent API
         // calls will always be invoked after that (even including asynchronous version of APIs).
-        mCreationComplete.store(true, std::memory_order_relaxed);
+        mCreationState.setCreated();
     }
 
     mHandleForSampling = mHandle;
@@ -464,14 +482,18 @@ void FTexture::setImageCommon(FEngine& engine, size_t const level,
             << "Operation not supported with multisample ("
             << unsigned(mSampleCount) << ") texture.";
 
-    FILAMENT_CHECK_PRECONDITION(xoffset + width <= valueForLevel(level, mWidth))
+    size_t const textureWidthAtLevel = valueForLevel(level, mWidth);
+    FILAMENT_CHECK_PRECONDITION(width <= textureWidthAtLevel &&
+            xoffset <= textureWidthAtLevel - width)
             << "xoffset (" << unsigned(xoffset) << ") + width (" << unsigned(width)
-            << ") > texture width (" << valueForLevel(level, mWidth) << ") at level ("
+            << ") > texture width (" << textureWidthAtLevel << ") at level ("
             << unsigned(level) << ")";
 
-    FILAMENT_CHECK_PRECONDITION(yoffset + height <= valueForLevel(level, mHeight))
+    size_t const textureHeightAtLevel = valueForLevel(level, mHeight);
+    FILAMENT_CHECK_PRECONDITION(height <= textureHeightAtLevel &&
+            yoffset <= textureHeightAtLevel - height)
             << "yoffset (" << unsigned(yoffset) << ") + height (" << unsigned(height)
-            << ") > texture height (" << valueForLevel(level, mHeight) << ") at level ("
+            << ") > texture height (" << textureHeightAtLevel << ") at level ("
             << unsigned(level) << ")";
 
     FILAMENT_CHECK_PRECONDITION(p.buffer) << "Data buffer is nullptr.";
@@ -498,10 +520,29 @@ void FTexture::setImageCommon(FEngine& engine, size_t const level,
             break;
     }
 
-    FILAMENT_CHECK_PRECONDITION(zoffset + depth <= effectiveTextureDepthOrLayers)
+    FILAMENT_CHECK_PRECONDITION(depth <= effectiveTextureDepthOrLayers &&
+            zoffset <= effectiveTextureDepthOrLayers - depth)
             << "zoffset (" << unsigned(zoffset) << ") + depth (" << unsigned(depth)
             << ") > texture depth (" << effectiveTextureDepthOrLayers << ") at level ("
             << unsigned(level) << ")";
+
+    // Vulkan stages each upload in a buffer tracked in 32 bits and GL takes compressed sizes as
+    // GLsizei, so a single upload is capped at INT32_MAX bytes. Checked before the empty-region
+    // return because the upload command is still sent in that case.
+    uint64_t const uploadSize = p.type == PixelDataType::COMPRESSED
+            ? p.size
+            : uint64_t(width) * height * depth *
+                      PixelBufferDescriptor::computeDataSize(p.format, p.type, 1, 1, 1);
+    FILAMENT_CHECK_PRECONDITION(uploadSize <= uint64_t(std::numeric_limits<int32_t>::max()))
+            << "upload of " << uploadSize << " bytes exceeds the maximum of "
+            << std::numeric_limits<int32_t>::max() << " bytes.";
+
+    // Some backends size their RGB to RGBA buffer as 4 * p.size / 3, so the multiply must not
+    // wrap.
+    FILAMENT_CHECK_PRECONDITION(
+            (p.format != PixelDataFormat::RGB && p.format != PixelDataFormat::RGB_INTEGER) ||
+            p.size <= SIZE_MAX / 4)
+            << "RGB pixel buffer is too large (size=" << size_t(p.size) << ")";
 
     if (UTILS_UNLIKELY(!width || !height || !depth)) {
         // The operation is a no-op, return immediately. The PixelBufferDescriptor callback
@@ -517,6 +558,22 @@ void FTexture::setImageCommon(FEngine& engine, size_t const level,
         size_t const bpr = PBD::computeDataSize(p.format, p.type, stride, 1, p.alignment);
         size_t const bpl = bpr * height; // TODO: PBD should have a "layer stride"
         // TODO: PBD should have a p.depth (# layers to skip)
+
+        // Vulkan's adjustedMemcpy infers the per-layer row count from the buffer
+        // (p.size / bpr / depth) and steps layers by that amount, while the check
+        // below assumes layers of exactly `height` rows. When the buffer holds more
+        // rows per layer than `height` and depth >= 2, the copy reads past the
+        // buffer even though the check below passes. Require the inferred layer
+        // height to cover the copied rows; this also promotes adjustedMemcpy's
+        // debug-only pbdHeight - top >= height assert to a release check.
+        size_t const inferredLayerHeight = bpr ? p.size / bpr / depth : 0;
+        FILAMENT_CHECK_PRECONDITION(p.top + height <= inferredLayerHeight)
+                << "buffer overflow: (size=" << size_t(p.size) << ", stride=" << size_t(p.stride)
+                << ", left=" << unsigned(p.left) << ", top=" << unsigned(p.top)
+                << ") smaller than specified region "
+                   "{{"
+                << unsigned(xoffset) << "," << unsigned(yoffset) << "," << unsigned(zoffset) << "},{"
+                << unsigned(width) << "," << unsigned(height) << "," << unsigned(depth) << "}}";
 
         /* Calculates the byte offset of the last pixel in a 3D sub-region. */
         auto const calculateLastPixelOffset = [bpp, bpr, bpl](
@@ -543,33 +600,52 @@ void FTexture::setImageCommon(FEngine& engine, size_t const level,
                    "{{"
                 << unsigned(xoffset) << "," << unsigned(yoffset) << "," << unsigned(zoffset) << "},{"
                 << unsigned(width) << "," << unsigned(height) << "," << unsigned(depth) << ")}}";
+    } else {
+        FILAMENT_CHECK_PRECONDITION(isCompressed())
+                << "Compressed data requires a compressed texture format, got internal format="
+                << unsigned(mFormat) << ".";
+
+        // Backends read whole blocks for the region, so a shorter buffer is read out of bounds.
+        uint64_t const blockWidth = backend::getBlockWidth(mFormat);
+        uint64_t const blockHeight = backend::getBlockHeight(mFormat);
+        uint64_t const bytesPerBlock = backend::getFormatSize(mFormat);
+        assert_invariant(blockWidth && blockHeight && bytesPerBlock);
+        uint64_t const requiredSize = ((width + blockWidth - 1) / blockWidth) *
+                                      ((height + blockHeight - 1) / blockHeight) *
+                                      depth * bytesPerBlock;
+
+        FILAMENT_CHECK_PRECONDITION(requiredSize <= p.size)
+                << "buffer overflow: (size=" << p.size << ") smaller than "
+                << requiredSize << " bytes required by compressed region {{"
+                << xoffset << "," << yoffset << "," << zoffset << "},{"
+                << width << "," << height << "," << depth << ")}}";
     }
 }
 
 void FTexture::setImage(FEngine& engine, size_t const level,
         uint32_t const xoffset, uint32_t const yoffset, uint32_t const zoffset,
         uint32_t const width, uint32_t const height, uint32_t const depth,
-        PixelBufferDescriptor&& p) const {
+        PixelBufferDescriptor&& p) {
 
-    FILAMENT_CHECK_PRECONDITION(isCreationComplete())
-            << "Texture is not created yet. It may be in the process of asynchronous loading";
+    FILAMENT_CHECK_PRECONDITION(isCreationSuccessful())
+            << "Texture is not usable: its creation is still in progress, or its asynchronous "
+               "creation was canceled";
 
     setImageCommon(engine, level, xoffset, yoffset, zoffset, width, height, depth, p);
 
     engine.getDriverApi().update3DImage(mHandle, uint8_t(level), xoffset, yoffset, zoffset, width,
             height, depth, std::move(p));
 
-    // this method shouldn't have been const
-    const_cast<FTexture*>(this)->updateLodRange(level);
+    updateLodRange(level);
 }
 
 AsyncCallId FTexture::setImageAsync(FEngine& engine, size_t const level,
         uint32_t const xoffset, uint32_t const yoffset, uint32_t const zoffset,
         uint32_t const width, uint32_t const height, uint32_t const depth,
         PixelBufferDescriptor&& p, backend::CallbackHandler* handler,
-        AsyncCompletionCallback callback, void* user) const {
+        AsyncCompletionCallback callback, void* user) {
 
-    // We skip the isCreationComplete() check for asynchronous APIs because they are designed to
+    // We skip the isCreationSuccessful() check for asynchronous APIs because they are designed to
     // function correctly regardless of whether the object's creation process is fully complete.
 
     setImageCommon(engine, level, xoffset, yoffset, zoffset, width, height, depth, p);
@@ -580,16 +656,16 @@ AsyncCallId FTexture::setImageAsync(FEngine& engine, size_t const level,
             xoffset, yoffset, zoffset, width, height, depth, std::move(p), handler,
             &TextureCallbackAdapter::func, cbWrapper);
 
-    // this method shouldn't have been const
-    const_cast<FTexture*>(this)->updateLodRange(level);
+    updateLodRange(level);
 
     return id;
 }
 
 void FTexture::setExternalImage(FEngine& engine, ExternalImageHandleRef image) {
     FILAMENT_CHECK_PRECONDITION(mExternal) << "The texture must be external.";
-    FILAMENT_CHECK_PRECONDITION(isCreationComplete())
-            << "Texture is not created yet. It may be in the process of asynchronous loading";
+    FILAMENT_CHECK_PRECONDITION(isCreationSuccessful())
+            << "Texture is not usable: its creation is still in progress, or its asynchronous "
+               "creation was canceled";
 
     // The call to setupExternalImage2 is synchronous, and allows the driver to take ownership of the
     // external image on this thread, if necessary.
@@ -610,8 +686,9 @@ void FTexture::setExternalImage(FEngine& engine, ExternalImageHandleRef image) {
 
 void FTexture::setExternalImage(FEngine& engine, void* image) {
     FILAMENT_CHECK_PRECONDITION(mExternal) << "The texture must be external.";
-    FILAMENT_CHECK_PRECONDITION(isCreationComplete())
-            << "Texture is not created yet. It may be in the process of asynchronous loading";
+    FILAMENT_CHECK_PRECONDITION(isCreationSuccessful())
+            << "Texture is not usable: its creation is still in progress, or its asynchronous "
+               "creation was canceled";
 
     // The call to setupExternalImage is synchronous, and allows the driver to take ownership of the
     // external image on this thread, if necessary.
@@ -632,8 +709,9 @@ void FTexture::setExternalImage(FEngine& engine, void* image) {
 
 void FTexture::setExternalImage(FEngine& engine, void* image, size_t const plane) {
     FILAMENT_CHECK_PRECONDITION(mExternal) << "The texture must be external.";
-    FILAMENT_CHECK_PRECONDITION(isCreationComplete())
-            << "Texture is not created yet. It may be in the process of asynchronous loading";
+    FILAMENT_CHECK_PRECONDITION(isCreationSuccessful())
+            << "Texture is not usable: its creation is still in progress, or its asynchronous "
+               "creation was canceled";
 
     // The call to setupExternalImage is synchronous, and allows the driver to take ownership of
     // the external image on this thread, if necessary.
@@ -655,8 +733,9 @@ void FTexture::setExternalImage(FEngine& engine, void* image, size_t const plane
 
 void FTexture::setExternalStream(FEngine& engine, FStream* stream) {
     FILAMENT_CHECK_PRECONDITION(mExternal) << "The texture must be external.";
-    FILAMENT_CHECK_PRECONDITION(isCreationComplete())
-            << "Texture is not created yet. It may be in the process of asynchronous loading";
+    FILAMENT_CHECK_PRECONDITION(isCreationSuccessful())
+            << "Texture is not usable: its creation is still in progress, or its asynchronous "
+               "creation was canceled";
 
     auto& api = engine.getDriverApi();
     auto texture = api.createTexture(
@@ -680,11 +759,12 @@ void FTexture::setExternalStream(FEngine& engine, FStream* stream) {
     }
 }
 
-void FTexture::generateMipmaps(FEngine& engine) const {
+void FTexture::generateMipmaps(FEngine& engine) {
     FILAMENT_CHECK_PRECONDITION(!mExternal)
             << "External Textures are not mipmappable.";
-    FILAMENT_CHECK_PRECONDITION(isCreationComplete())
-            << "Texture is not created yet. It may be in the process of asynchronous loading";
+    FILAMENT_CHECK_PRECONDITION(isCreationSuccessful())
+            << "Texture is not usable: its creation is still in progress, or its asynchronous "
+               "creation was canceled";
     FILAMENT_CHECK_PRECONDITION(mTarget != SamplerType::SAMPLER_3D)
             << "3D Textures are not mipmappable.";
 
@@ -702,8 +782,7 @@ void FTexture::generateMipmaps(FEngine& engine) const {
     }
 
     engine.getDriverApi().generateMipmaps(mHandle);
-    // this method shouldn't have been const
-    const_cast<FTexture*>(this)->updateLodRange(0, mLevelCount);
+    updateLodRange(0, mLevelCount);
 }
 
 bool FTexture::textureHandleCanMutate() const noexcept {
@@ -762,15 +841,17 @@ Handle<HwTexture> FTexture::createPlaceholderTexture(
 }
 
 backend::Handle<backend::HwTexture> FTexture::getHwHandle() const {
-    FILAMENT_CHECK_PRECONDITION(isCreationComplete())
-            << "Texture is not created yet. It may be in the process of asynchronous loading";
+    FILAMENT_CHECK_PRECONDITION(isCreationSuccessful())
+            << "Texture is not usable: its creation is still in progress, or its asynchronous "
+               "creation was canceled";
 
     return mHandle;
 }
 
 Handle<HwTexture> FTexture::getHwHandleForSampling() const {
-    FILAMENT_CHECK_PRECONDITION(isCreationComplete())
-            << "Texture is not created yet. It may be in the process of asynchronous loading";
+    FILAMENT_CHECK_PRECONDITION(isCreationSuccessful())
+            << "Texture is not usable: its creation is still in progress, or its asynchronous "
+               "creation was canceled";
 
     if (UTILS_UNLIKELY(mExternal && !mHandleForSampling)) {
         return setHandleForSampling(createPlaceholderTexture(*mDriver));
@@ -794,32 +875,37 @@ void FTexture::updateLodRange(uint8_t const level) noexcept {
     updateLodRange(level, 1);
 }
 
-bool FTexture::isTextureFormatSupported(FEngine& engine, InternalFormat const format) noexcept {
-    return engine.getDriverApi().isTextureFormatSupported(format);
+// The capability queries below don't modify the engine, but the synchronous DriverApi calls
+// aren't const.
+
+bool FTexture::isTextureFormatSupported(FEngine const& engine,
+        InternalFormat const format) noexcept {
+    return const_cast<FEngine&>(engine).getDriverApi().isTextureFormatSupported(format);
 }
 
-bool FTexture::isTextureFormatMipmappable(FEngine& engine, InternalFormat const format) noexcept {
-    return engine.getDriverApi().isTextureFormatMipmappable(format);
+bool FTexture::isTextureFormatMipmappable(FEngine const& engine,
+        InternalFormat const format) noexcept {
+    return const_cast<FEngine&>(engine).getDriverApi().isTextureFormatMipmappable(format);
 }
 
 bool FTexture::isTextureFormatCompressed(InternalFormat const format) noexcept {
     return isCompressedFormat(format);
 }
 
-bool FTexture::isProtectedTexturesSupported(FEngine& engine) noexcept {
-    return engine.getDriverApi().isProtectedTexturesSupported();
+bool FTexture::isProtectedTexturesSupported(FEngine const& engine) noexcept {
+    return const_cast<FEngine&>(engine).getDriverApi().isProtectedTexturesSupported();
 }
 
-bool FTexture::isTextureSwizzleSupported(FEngine& engine) noexcept {
-    return engine.getDriverApi().isTextureSwizzleSupported();
+bool FTexture::isTextureSwizzleSupported(FEngine const& engine) noexcept {
+    return const_cast<FEngine&>(engine).getDriverApi().isTextureSwizzleSupported();
 }
 
-size_t FTexture::getMaxTextureSize(FEngine& engine, Sampler type) noexcept {
-    return engine.getDriverApi().getMaxTextureSize(type);
+size_t FTexture::getMaxTextureSize(FEngine const& engine, Sampler type) noexcept {
+    return const_cast<FEngine&>(engine).getDriverApi().getMaxTextureSize(type);
 }
 
-size_t FTexture::getMaxArrayTextureLayers(FEngine& engine) noexcept {
-    return engine.getDriverApi().getMaxArrayTextureLayers();
+size_t FTexture::getMaxArrayTextureLayers(FEngine const& engine) noexcept {
+    return const_cast<FEngine&>(engine).getDriverApi().getMaxArrayTextureLayers();
 }
 
 size_t FTexture::computeTextureDataSize(Format const format, Type const type,
@@ -841,6 +927,8 @@ bool FTexture::validatePixelFormatAndType(TextureFormat const internalFormat,
     switch (internalFormat) {
         case TextureFormat::R8:
         case TextureFormat::R8_SNORM:
+        case TextureFormat::R16:
+        case TextureFormat::R16_SNORM:
         case TextureFormat::R16F:
         case TextureFormat::R32F:
             if (format != PixelDataFormat::R) {
@@ -861,6 +949,8 @@ bool FTexture::validatePixelFormatAndType(TextureFormat const internalFormat,
 
         case TextureFormat::RG8:
         case TextureFormat::RG8_SNORM:
+        case TextureFormat::RG16:
+        case TextureFormat::RG16_SNORM:
         case TextureFormat::RG16F:
         case TextureFormat::RG32F:
             if (format != PixelDataFormat::RG) {
@@ -885,6 +975,8 @@ bool FTexture::validatePixelFormatAndType(TextureFormat const internalFormat,
         case TextureFormat::SRGB8:
         case TextureFormat::RGB8_SNORM:
         case TextureFormat::R11F_G11F_B10F:
+        case TextureFormat::RGB16:
+        case TextureFormat::RGB16_SNORM:
         case TextureFormat::RGB16F:
         case TextureFormat::RGB32F:
             if (format != PixelDataFormat::RGB) {
@@ -909,6 +1001,8 @@ bool FTexture::validatePixelFormatAndType(TextureFormat const internalFormat,
         case TextureFormat::SRGB8_A8:
         case TextureFormat::RGBA8_SNORM:
         case TextureFormat::RGB10_A2:
+        case TextureFormat::RGBA16:
+        case TextureFormat::RGBA16_SNORM:
         case TextureFormat::RGBA16F:
         case TextureFormat::RGBA32F:
             if (format != PixelDataFormat::RGBA) {
@@ -1052,6 +1146,10 @@ bool FTexture::validatePixelFormatAndType(TextureFormat const internalFormat,
             }
             break;
 
+        case TextureFormat::R16:
+        case TextureFormat::RG16:
+        case TextureFormat::RGB16:
+        case TextureFormat::RGBA16:
         case TextureFormat::R16UI:
         case TextureFormat::RG16UI:
         case TextureFormat::RGB16UI:
@@ -1061,6 +1159,10 @@ bool FTexture::validatePixelFormatAndType(TextureFormat const internalFormat,
             }
             break;
 
+        case TextureFormat::R16_SNORM:
+        case TextureFormat::RG16_SNORM:
+        case TextureFormat::RGB16_SNORM:
+        case TextureFormat::RGBA16_SNORM:
         case TextureFormat::R16I:
         case TextureFormat::RG16I:
         case TextureFormat::RGB16I:

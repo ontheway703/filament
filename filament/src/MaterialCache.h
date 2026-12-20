@@ -31,6 +31,8 @@
 #include <utils/Invocable.h>
 #include <utils/RefCountedMap.h>
 
+#include <cstdint>
+
 namespace filament {
 
 class Material;
@@ -53,8 +55,23 @@ public:
     using SpecializationConstantInternPool =
             utils::InternPool<backend::Program::SpecializationConstant>;
 
-    using ProgramCache =
-            utils::RefCountedMap<ProgramSpecialization, backend::Handle<backend::HwProgram>>;
+    // ProgramSpecialization keys hold a Slice into mSpecializationConstantsInternPool.
+    // Storing the owning Ref in the cache value keeps that slice valid while the entry
+    // resides in the active map or LRU cache, until final eviction.
+    struct ProgramCacheEntry {
+        bool operator==(ProgramCacheEntry const& rhs) const noexcept {
+            return program == rhs.program;
+        }
+
+        bool operator!=(ProgramCacheEntry const& rhs) const noexcept {
+            return !(*this == rhs);
+        }
+
+        backend::Handle<backend::HwProgram> program;
+        SpecializationConstantInternPool::Ref constants;
+    };
+
+    using ProgramCache = utils::RefCountedMap<ProgramSpecialization, ProgramCacheEntry>;
 
     MaterialCache(uint32_t materialCapacity, uint32_t programCapacity);
     ~MaterialCache();
@@ -73,10 +90,23 @@ public:
 
     // Acquire or create a new entry in the cache for the given material data.
     MaterialDefinition* UTILS_NULLABLE acquireMaterial(FEngine& engine, const void* UTILS_NONNULL data,
-            size_t size) noexcept;
+            size_t size, bool copyPayload = true) noexcept;
 
     // Release an entry in the cache, potentially freeing its GPU resources.
     void releaseMaterial(FEngine& engine, MaterialDefinition const& definition) noexcept;
+
+    backend::Handle<backend::HwProgram> acquireProgram(ProgramSpecialization const& key) noexcept;
+
+    backend::Handle<backend::HwProgram> getOrAcquireProgram(FEngine& engine,
+            ProgramSpecialization const& key, MaterialDefinition const& definition,
+            MaterialParser const& parser, backend::CompilerPriorityQueue priorityQueue,
+            bool isGet) noexcept;
+
+    void releaseProgram(FEngine& engine, ProgramSpecialization const& key) noexcept;
+
+    // Never reused, so program cache keys can't alias a freed definition.
+    // Main thread only, like material creation.
+    uint64_t allocateDefinitionId() noexcept { return ++mNextDefinitionId; }
 
 private:
     // TODO: investigate using custom allocators for the below data structures?
@@ -88,9 +118,11 @@ private:
     utils::RefCountedMap<MaterialKey, std::unique_ptr<MaterialDefinition>, MaterialKey::Hash>
             mDefinitions;
 
-    utils::RefCountedMap<ProgramSpecialization, backend::Handle<backend::HwProgram>> mPrograms;
-
     utils::InternPool<backend::Program::SpecializationConstant> mSpecializationConstantsInternPool;
+
+    ProgramCache mPrograms;
+
+    uint64_t mNextDefinitionId = 0;
 };
 
 } // namespace filament

@@ -90,9 +90,22 @@ elseif (FILAMENT_SAMPLES_STEREO_TYPE STREQUAL "multiview")
 endif ()
 
 function(build_ubershader NAME SRC SHADINGMODEL BLENDING)
+    cmake_parse_arguments(ARG "NO_CLEAR_COAT" "" "" ${ARGN})
     set(DEST "${RESOURCE_DIR}/${NAME}")
     configure_file(materials/${SRC}.mat.in "${DEST}.mat" COPYONLY)
-    configure_file(materials/${SRC}.spec.in "${DEST}.spec" COPYONLY)
+
+    set(SUFFIX "")
+    set(DEFINES)
+    if (ARG_NO_CLEAR_COAT)
+        set(SUFFIX "_nocc")
+        set(DEFINES -DGLTFIO_EXT_NO_CLEAR_COAT)
+        file(READ materials/${SRC}.spec.in SPEC)
+        string(REGEX REPLACE "(ClearCoat[A-Za-z]*) = optional" "\\1 = unsupported" SPEC "${SPEC}")
+        file(CONFIGURE OUTPUT "${DEST}.spec" CONTENT "${SPEC}" @ONLY)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS materials/${SRC}.spec.in)
+    else()
+        configure_file(materials/${SRC}.spec.in "${DEST}.spec" COPYONLY)
+    endif()
 
     set(TEMPLATE_ARGS
         -TCUSTOM_PARAMS="// no custom params"
@@ -101,11 +114,12 @@ function(build_ubershader NAME SRC SHADINGMODEL BLENDING)
         -TDOUBLESIDED=false
         -TTRANSPARENCY=default
         -TSHADINGMODEL=${SHADINGMODEL}
-        -TBLENDING=${BLENDING})
+        -TBLENDING=${BLENDING}
+        -TMATERIAL_NAME=${SRC}_${SHADINGMODEL}_${BLENDING}${SUFFIX})
 
     add_custom_command(
         OUTPUT "${NAME}.filamat"
-        COMMAND matc ${MATC_FLAGS} ${TEMPLATE_ARGS} -o "${NAME}.filamat" "${NAME}.mat"
+        COMMAND matc ${MATC_FLAGS} ${DEFINES} ${TEMPLATE_ARGS} -o "${NAME}.filamat" "${NAME}.mat"
         DEPENDS matc "${DEST}.mat"
         WORKING_DIRECTORY ${RESOURCE_DIR}
         COMMENT "Compiling material ${NAME}")
@@ -151,10 +165,18 @@ build_ubershader(transmission_masked       transmission    lit masked)
 build_ubershader(volume_opaque             volume          lit opaque)
 build_ubershader(volume_fade               volume          lit fade)
 build_ubershader(volume_masked             volume          lit masked)
-build_ubershader(sheen                     sheen           _ _)
+build_ubershader(sheen_opaque              sheen           lit opaque)
+build_ubershader(sheen_fade                sheen           lit fade)
+build_ubershader(sheen_masked              sheen           lit masked)
 build_ubershader(specular_opaque           specular        lit opaque)
 build_ubershader(specular_fade             specular        lit fade)
 build_ubershader(specular_masked           specular        lit masked)
+
+# Most lit materials don't use clear coat. These skip its lobe, and since the cheapest suitable
+# spec wins, they are picked over lit_* whenever clear coat isn't needed.
+build_ubershader(lit_opaque_nocc           base            lit opaque  NO_CLEAR_COAT)
+build_ubershader(lit_fade_nocc             base            lit fade    NO_CLEAR_COAT)
+build_ubershader(lit_masked_nocc           base            lit masked  NO_CLEAR_COAT)
 
 add_custom_target(uberz_file_ext DEPENDS ${UBERZ_OUTPUT_PATH})
 set_target_properties(uberz_file_ext PROPERTIES FOLDER Libs)
@@ -199,7 +221,7 @@ target_include_directories(gltfio_ext_core PUBLIC ${PUBLIC_HDR_DIR})
 set_target_properties(gltfio_ext_core PROPERTIES FOLDER Libs)
 
 target_compile_definitions(gltfio_ext_core PUBLIC -DGLTFIO_EXT_DRACO_SUPPORTED=1)
-target_link_libraries(gltfio_ext_core PUBLIC dracodec meshoptimizer ${WEBP_DECODER_LIB_TARGET})
+target_link_libraries(gltfio_ext_core PUBLIC dracodec meshoptimizer zstd ${WEBP_DECODER_LIB_TARGET})
 
 if (WASM_PTHREADS)
     target_compile_definitions(gltfio_ext_core PUBLIC -DFILAMENT_WASM_THREADS)
