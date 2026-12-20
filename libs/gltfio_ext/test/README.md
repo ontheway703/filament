@@ -46,15 +46,15 @@ cd out/cmake-debug/libs/gltfio_ext
 
 ## 测试概览
 
-本地 Debug 基线包含 11 个可执行文件、133 项测试，全部通过，无跳过。缺少测试文件或资源时运行脚本应失败。
+本地 Debug 基线包含 11 个可执行文件、137 项测试，全部通过，无跳过。缺少测试文件或资源时运行脚本应失败。
 
 | 测试文件 | 类型 | 用例数 | 依赖库 | 需要资源 | 功能覆盖 |
 |---------|------|-------|--------|---------|---------|
 | test_animation_asset.cpp | 单元测试 | 22 | gltfio_ext_core | 否 | AnimationAsset 数据验证 |
-| test_gltfio_ext.cpp | 集成测试 | 10 | gltfio_ext + uberarchive_ext | 是 | 基础加载流程与上游损坏输入回归测试 |
+| gltfio_test.cpp | 集成测试 | 10 | gltfio_ext + uberarchive_ext | 是 | 基础加载流程与上游损坏输入回归测试 |
 | test_asset_loader.cpp | 集成测试 | 13 | gltfio_ext + uberarchive_ext | 是 | loadAnimationAsset() API |
 | test_animation_binding.cpp | 集成测试 | 9 | gltfio_ext + uberarchive_ext | 是 | 骨骼名称映射（含实例化）|
-| test_instance_lifecycle.cpp | 集成测试 | 9 | gltfio_ext + uberarchive_ext | 是 | 多实例隔离、Scene 迁移、扩容、冻结与销毁 |
+| test_instance_lifecycle.cpp | 集成测试 | 12 | gltfio_ext + uberarchive_ext | 是 | 多实例隔离、Scene 迁移、扩容、冻结与销毁 |
 | test_bone_matrices.cpp | 集成测试 | 5 | gltfio_ext + uberarchive_ext | 是 | 骨骼矩阵更新 |
 | test_animator_lifecycle.cpp | 集成测试 | 9 | gltfio_ext + uberarchive_ext | 是 | 资源生命周期 |
 | test_animator_playback.cpp | 集成测试 | 14 | gltfio_ext + uberarchive_ext | 是 | 外部动画播放 |
