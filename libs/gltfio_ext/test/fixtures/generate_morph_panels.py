@@ -63,9 +63,9 @@ def build(weights, boundaries=False):
     if boundaries:
         # Hold the first translation until t=1, then jump at the exact key.
         clips[0]["samplers"][0]["interpolation"] = "STEP"
-        # A single scale key must remain active for the whole translation clip.
+        # A constant scale channel sets the duration past the translation's last key.
         clips[0]["samplers"][1] = {
-            "input": store("SCALAR", [0.0]),
+            "input": store("SCALAR", [2.5]),
             "output": store("VEC3", [(1.5, 1.5, 1.5)]),
             "interpolation": "LINEAR",
         }

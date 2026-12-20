@@ -211,8 +211,9 @@ TEST_F(InstanceLifecycleTest, StepBoundariesAndSingleKeyChannels) {
     ASSERT_TRUE(panel);
     auto const transform = tm.getInstance(panel);
     ASSERT_TRUE(transform);
+    EXPECT_FLOAT_EQ(animator->getAnimationDuration(0), 2.5f);
     auto verify = [&](auto sample) {
-        for (float time : { 0.0f, 0.999f, 1.0f, 1.001f, 1.999f, 2.0f, 0.5f }) {
+        for (float time : { 0.0f, 0.999f, 1.0f, 1.001f, 1.999f, 2.0f, 2.5f, 0.5f }) {
             SCOPED_TRACE(time);
             sample(time);
             auto const pose = tm.getTransform(transform);
@@ -225,6 +226,7 @@ TEST_F(InstanceLifecycleTest, StepBoundariesAndSingleKeyChannels) {
     auto external = mLoader->loadAnimationAsset(bytes.data(), uint32_t(bytes.size()));
     ASSERT_TRUE(external);
     ASSERT_EQ(animator->loadAnimationsFromSource("timing", external.get()), 3u);
+    EXPECT_FLOAT_EQ(animator->getAnimationDuration("timing", "Move"), 2.5f);
     verify([&](float time) { ASSERT_TRUE(animator->applyAnimation("timing", "Move", time)); });
     animator->unloadAnimationsFromSource("timing");
 }

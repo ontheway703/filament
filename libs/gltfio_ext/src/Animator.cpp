@@ -538,9 +538,9 @@ Animator::Animator(FFilamentAsset const* asset, FFilamentInstance* instance) {
             const cgltf_animation_sampler& srcSampler = srcSamplers[j];
             Sampler& dstSampler = dstAnim.samplers[j];
             createSampler(srcSampler, dstSampler);
-            if (dstSampler.times.size() > 1) {
-                float maxtime = dstSampler.times.back();
-                dstAnim.duration = std::max(dstAnim.duration, maxtime);
+            // A constant channel may still supply the last timestamp of the clip.
+            if (!dstSampler.times.empty()) {
+                dstAnim.duration = std::max(dstAnim.duration, dstSampler.times.back());
             }
         }
 
