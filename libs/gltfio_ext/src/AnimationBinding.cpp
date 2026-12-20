@@ -121,6 +121,9 @@ bool AnimationBinding::buildMapping() {
     mNodeToEntityMap.clear();
     mNodeToInstanceMap.clear();
     mUnmatchedBones.clear();
+    mAmbiguousTargets.clear();
+    mEligibleNodeCount = 0;
+    mMatchedNodeCount = 0;
 
     // === 第 2 步：参数有效性检查 ===
     if (!mExternalAnim || !mAsset || !mEngine) {
@@ -146,8 +149,6 @@ bool AnimationBinding::buildMapping() {
 
     // === 第 4 步：遍历动画节点，按名称匹配到网格实体 ===
     // 注意：跳过空名称节点（辅助节点、变换节点等），它们不参与骨骼匹配
-    mEligibleNodeCount = 0;
-    mMatchedNodeCount = 0;
 
     for (size_t i = 0; i < mExternalAnim->nodes.size(); i++) {
         const auto& node = mExternalAnim->nodes[i];
@@ -278,7 +279,9 @@ void AnimationBinding::buildResidentBoneMap(std::map<std::string, Entity>& outMa
         // 直接用当前 entity 查询名称
         const char* name = mNameProvider->getName(entity);
         if (name && name[0] != '\0') {
-            outMap[std::string(name)] = entity;
+            // An invalid entity is a persistent ambiguity marker, even on a third hit.
+            auto [it, unique] = outMap.emplace(name, entity);
+            if (!unique && it->second != entity) it->second = Entity{};
         }
     }
 }
@@ -316,6 +319,10 @@ bool AnimationBinding::matchByBoneName(
     }
 
     Entity entity = it->second;
+    if (!entity) {
+        mAmbiguousTargets.insert(nodeIndex);
+        return false;
+    }
 
     // 存储 node → entity 映射（主要用于调试）
     mNodeToEntityMap[nodeIndex] = entity;

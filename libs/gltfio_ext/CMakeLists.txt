@@ -278,6 +278,11 @@ set(GLTFIO_EXT_GENERATED_FIXTURES
         "${CMAKE_CURRENT_BINARY_DIR}/ecorche_animation_only.glb"
         "${CMAKE_CURRENT_BINARY_DIR}/ecorche_full.glb"
         "${CMAKE_CURRENT_BINARY_DIR}/ecorche_mesh_only.glb"
+        "${CMAKE_CURRENT_BINARY_DIR}/skin-256.glb"
+        "${CMAKE_CURRENT_BINARY_DIR}/skin-257.glb"
+        "${CMAKE_CURRENT_BINARY_DIR}/skin-513.glb"
+        "${CMAKE_CURRENT_BINARY_DIR}/skin-513-unused.glb"
+        "${CMAKE_CURRENT_BINARY_DIR}/skin-24-duplicates.glb"
         "${CMAKE_CURRENT_BINARY_DIR}/xmuscle_skinning_512.glb")
 
 add_custom_command(
@@ -295,6 +300,7 @@ set(MORPH_PANELS
         "${CMAKE_CURRENT_BINARY_DIR}/panel-omitted.glb"
         "${CMAKE_CURRENT_BINARY_DIR}/panel-zero.glb"
         "${CMAKE_CURRENT_BINARY_DIR}/panel-authored.glb"
+        "${CMAKE_CURRENT_BINARY_DIR}/panel-cubic.glb"
         "${CMAKE_CURRENT_BINARY_DIR}/panel-boundaries.glb")
 set(MORPH_PANEL_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/generate_morph_panels.py")
 add_custom_command(

@@ -24,6 +24,8 @@
 #include <gltfio_ext/MaterialProvider.h>
 #include <gltfio_ext/ResourceLoader.h>
 
+#include <private/filament/EngineEnums.h>
+
 #include <filament/Engine.h>
 #include <filament/RenderableManager.h>
 #include <filament/Scene.h>
@@ -190,6 +192,166 @@ TEST_F(InstanceLifecycleTest, PartialClipAfterReleaseUsesOriginalTransform) {
             }
         }
     }
+}
+
+TEST_F(InstanceLifecycleTest, SkinningBudgetCountsOnlyUsedPalettes) {
+    AssetLoader::SkinningLimit limit;
+    auto check = [&](char const* path, size_t required) {
+        SCOPED_TRACE(path);
+        auto bytes = readBinaryFile(path);
+        ASSERT_FALSE(bytes.empty());
+        std::array<FilamentInstance*, 2> instances{};
+        auto* asset = mLoader->createInstancedAsset(bytes.data(), uint32_t(bytes.size()),
+                instances.data(), instances.size(), &limit);
+        if (asset) mAssets.push_back(asset);
+        if (required > CONFIG_MAX_BONE_COUNT) {
+            EXPECT_FALSE(asset);
+            EXPECT_FALSE(instances[0]);
+            EXPECT_FALSE(instances[1]);
+            EXPECT_EQ(limit.requested, required);
+            EXPECT_EQ(limit.limit, CONFIG_MAX_BONE_COUNT);
+        } else {
+            ASSERT_TRUE(asset && instances[0] && instances[1]);
+            EXPECT_EQ(limit.requested, 0u);
+            EXPECT_EQ(limit.limit, 0u);
+            ASSERT_TRUE(mResourceLoader->loadResources(asset));
+        }
+    };
+    check("skin-256.glb", 256u);
+    check("skin-257.glb", 257u);
+    check("xmuscle_skinning_512.glb", 512u);
+    check("skin-513.glb", 513u);
+    check("skin-513-unused.glb", 0u);
+}
+
+TEST_F(InstanceLifecycleTest, CubicSplineUsesSecondsForEveryPath) {
+    auto bytes = readBinaryFile("panel-cubic.glb");
+    ASSERT_FALSE(bytes.empty());
+    FilamentInstance* instance = nullptr;
+    auto* asset = createAsset(bytes, &instance, 1);
+    ASSERT_TRUE(asset && instance);
+    ASSERT_TRUE(mResourceLoader->loadResources(asset));
+    auto* animator = instance->getAnimator();
+    ASSERT_TRUE(animator);
+    auto external = mLoader->loadAnimationAsset(bytes.data(), uint32_t(bytes.size()));
+    ASSERT_TRUE(external);
+    ASSERT_EQ(external->getAnimationCount(), 3u);
+    // Three keys with two morph weights, each storing in, value and out exactly once.
+    ASSERT_EQ(external->getAnimation(2).samplers[0].values.size(), 18u);
+    std::vector<Animator::ChannelIssue> issues;
+    ASSERT_EQ(animator->loadAnimationsFromSource("cubic", external.get(), &issues), 3u);
+    EXPECT_TRUE(issues.empty());
+    asset->releaseSourceData();
+    external.reset();
+    auto& tm = mEngine->getTransformManager();
+    auto const panel = tm.getInstance(asset->getFirstEntityByName("Panel"));
+    ASSERT_TRUE(panel);
+    for (bool cached : {false, true}) {
+        SCOPED_TRACE(cached);
+        auto sample = [&](size_t i, char const* name, float time) {
+            if (cached) {
+                ASSERT_TRUE(animator->applyAnimation("cubic", name, time));
+            } else {
+                animator->applyAnimation(i, time);
+            }
+        };
+        ASSERT_TRUE(animator->resetToBindPose());
+        sample(0, "Move", 0.0f);
+        EXPECT_FLOAT_EQ(tm.getTransform(panel)[3].x, 0.0f);
+        sample(0, "Move", 1.0f);
+        EXPECT_FLOAT_EQ(tm.getTransform(panel)[3].x, 0.75f);
+        EXPECT_FLOAT_EQ(tm.getTransform(panel)[1].y, 0.75f);
+        sample(0, "Move", 2.0f);
+        EXPECT_FLOAT_EQ(tm.getTransform(panel)[3].x, 1.0f);
+        sample(0, "Move", 2.25f);
+        EXPECT_FLOAT_EQ(tm.getTransform(panel)[3].x, 0.625f);
+        sample(0, "Move", 2.5f);
+        EXPECT_FLOAT_EQ(tm.getTransform(panel)[3].x, 0.0f);
+        sample(1, "Spin", 1.0f);
+        // Normalized quaternion (0, 0, 0.25, 1) gives sin(angle) = 8/17.
+        EXPECT_NEAR(tm.getTransform(panel)[0].y, 8.0f / 17.0f, 0.00001f);
+        sample(2, "Shape", 1.0f);
+        sample(2, "Shape", 2.5f);
+    }
+}
+
+TEST_F(InstanceLifecycleTest, DiagnosticsAndReplacementKeepOnlyUniqueChannels) {
+    auto mesh = readBinaryFile("skin-24-duplicates.glb");
+    auto bytes = readBinaryFile("ecorche_animation_only.glb");
+    ASSERT_FALSE(mesh.empty());
+    ASSERT_FALSE(bytes.empty());
+    FilamentInstance* instance = nullptr;
+    auto* asset = createAsset(mesh, &instance, 1);
+    ASSERT_TRUE(asset && instance);
+    ASSERT_TRUE(mResourceLoader->loadResources(asset));
+    auto* animator = instance->getAnimator();
+    ASSERT_TRUE(animator);
+    auto motion = mLoader->loadAnimationAsset(bytes.data(), uint32_t(bytes.size()));
+    ASSERT_TRUE(motion);
+    motion->nodes.resize(24);
+    motion->joints.clear();
+    motion->animations.resize(2);
+    auto& first = motion->animations[0];
+    auto& second = motion->animations[1];
+    first.channels[0].targetNodeIndex = 0;
+    second.channels[0].targetNodeIndex = 1;
+    auto add = [&](int node) {
+        auto channel = second.channels.front();
+        channel.targetNodeIndex = node;
+        second.channels.push_back(channel);
+    };
+    add(22); // Two eligible joints.
+    add(23); // Missing, but 22/24 source names still match.
+    using Reason = Animator::ChannelIssue::Reason;
+    std::vector<Animator::ChannelIssue> issues;
+    auto const* id = "source-with-a-name-longer-than-the-inline-string-buffer";
+    animator->setAnimationCacheSize(2);
+    ASSERT_EQ(animator->loadAnimationsFromSource(id, motion.get(), &issues), 2u);
+    ASSERT_EQ(issues.size(), 2u);
+    EXPECT_EQ(issues[0].clipIndex, 1u);
+    EXPECT_EQ(issues[0].channelIndex, 1u);
+    EXPECT_EQ(issues[0].reason, Reason::AmbiguousTarget);
+    EXPECT_EQ(issues[1].reason, Reason::MissingTarget);
+
+    // Bone_000 also names a mesh; a unique joint must win without moving the mesh itself.
+    auto& tm = mEngine->getTransformManager();
+    auto const root = tm.getInstance(instance->getJointsAt(0)[0]);
+    auto const surface = tm.getInstance(findRenderable(*instance, mEngine->getRenderableManager()));
+    ASSERT_TRUE(root && surface);
+    ASSERT_TRUE(animator->applyAnimation(id, "Pull", first.getDuration()));
+    EXPECT_NEAR(tm.getTransform(root)[3].x, 0.01f, 0.00001f);
+    EXPECT_FLOAT_EQ(tm.getTransform(surface)[3].x, 0.0f);
+
+    // A duplicate path must not silently win by channel order. This also leaves no valid
+    // channel in clip 1, so neither replacing the existing source nor LRU eviction can occur.
+    add(1);
+    for (auto* candidate : {id, "other"}) {
+        EXPECT_EQ(animator->loadAnimationsFromSource(candidate, motion.get(), &issues), 0u);
+        ASSERT_EQ(issues.size(), 4u);
+        EXPECT_EQ(issues[0].reason, Reason::DuplicateChannel);
+        EXPECT_EQ(issues[3].reason, Reason::DuplicateChannel);
+        EXPECT_FALSE(animator->hasSource("other"));
+        EXPECT_TRUE(animator->hasAnimation(id, "Pull"));
+        EXPECT_TRUE(animator->applyAnimation(id, "Push", second.getDuration()));
+        EXPECT_EQ(animator->getAnimationCacheStats().cachedCount, 2u);
+    }
+    second.channels.resize(1);
+    motion->nodes[2].name = motion->nodes[1].name;
+    EXPECT_EQ(animator->loadAnimationsFromSource(id, motion.get(), &issues), 0u);
+    ASSERT_EQ(issues.size(), 1u);
+    EXPECT_EQ(issues.front().reason, Reason::DuplicateSource);
+    motion->nodes[2].name = "unmatched";
+    add(2);
+    // Below the global threshold, diagnostics still retain the skipped target.
+    EXPECT_EQ(animator->loadAnimationsFromSource(id, motion.get(), &issues), 0u);
+    ASSERT_EQ(issues.size(), 1u);
+    EXPECT_EQ(issues.front().reason, Reason::MissingTarget);
+    EXPECT_TRUE(animator->hasAnimation(id, "Push"));
+    animator->unloadAnimationsFromSource(id);
+    animator->unloadAnimationsFromSource(id);
+    EXPECT_EQ(animator->getAnimationCacheStats().cachedCount, 0u);
+    EXPECT_FALSE(animator->hasAnimationByName("Pull"));
+    EXPECT_FALSE(animator->hasSource(id));
 }
 
 TEST_F(InstanceLifecycleTest, StepBoundariesAndSingleKeyChannels) {

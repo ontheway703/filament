@@ -50,7 +50,9 @@
 #include <cgltf.h>
 #include <tsl/robin_map.h>
 
+#include <memory>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -110,15 +112,30 @@ struct FFilamentAsset : public FilamentAsset {
     struct ResourceInfo;
     struct ResourceInfoExtended;
 
+    // Encapsulates reference-counted source data, which includes the cgltf hierachy
+    // and potentially also includes buffer data that can be uploaded to the GPU.
+    struct SourceAsset {
+        ~SourceAsset() { cgltf_free(hierarchy); }
+        cgltf_data* hierarchy = nullptr;
+        DracoCache dracoCache;
+        utils::FixedCapacityVector<uint8_t> glbData;
+    };
+
+    // We used shared ownership for the raw cgltf data in order to permit ResourceLoader to
+    // complete various asynchronous work (e.g. uploading buffers to the GPU) even after the asset
+    // or ResourceLoader have been destroyed.
+    using SourceHandle = std::shared_ptr<SourceAsset>;
+
     FFilamentAsset(Engine* engine, utils::NameComponentManager* names,
             utils::EntityManager* entityManager, NodeManager* nodeManager,
-            TrsTransformManager* trsTransformManager, const cgltf_data* srcAsset,
+            TrsTransformManager* trsTransformManager, SourceHandle source,
             bool useExtendedAlgo) :
             mEngine(engine), mNameManager(names), mEntityManager(entityManager),
             mNodeManager(nodeManager), mTrsTransformManager(trsTransformManager),
-            mSourceAsset(new SourceAsset {(cgltf_data*)srcAsset}),
-            mTextures(srcAsset->textures_count),
-            mMeshCache(srcAsset->meshes_count) {
+            mSourceAsset(std::move(source)),
+            mTextures(mSourceAsset->hierarchy->textures_count),
+            mMeshCache(mSourceAsset->hierarchy->meshes_count) {
+        auto const* srcAsset = mSourceAsset->hierarchy;
         // Initialize mTextures with default slots, one per cgltf_texture index.
         for (size_t i = 0; i < srcAsset->textures_count; ++i) {
             mTextures[i].gltfTextureIndex = i;
@@ -307,19 +324,6 @@ struct FFilamentAsset : public FilamentAsset {
     const cgltf_accessor mGenerateNormals = {};
     const cgltf_accessor mGenerateTangents = {};
 
-    // Encapsulates reference-counted source data, which includes the cgltf hierachy
-    // and potentially also includes buffer data that can be uploaded to the GPU.
-    struct SourceAsset {
-        ~SourceAsset() { cgltf_free(hierarchy); }
-        cgltf_data* hierarchy;
-        DracoCache dracoCache;
-        utils::FixedCapacityVector<uint8_t> glbData;
-    };
-
-    // We used shared ownership for the raw cgltf data in order to permit ResourceLoader to
-    // complete various asynchronous work (e.g. uploading buffers to the GPU) even after the asset
-    // or ResourceLoader have been destroyed.
-    using SourceHandle = std::shared_ptr<SourceAsset>;
     SourceHandle mSourceAsset;
 
     // The mapping of root nodes to scene membership sets.

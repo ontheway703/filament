@@ -205,6 +205,17 @@ public:
     FilamentAsset* createInstancedAsset(const uint8_t* bytes, uint32_t numBytes,
             FilamentInstance** instances, size_t numInstances);
 
+    //! Filled only when a mesh requires a larger joint palette than this build supports.
+    struct SkinningLimit {
+        size_t requested = 0;
+        size_t limit = 0;
+    };
+
+    //! Same operation. On failure, leaves instances untouched and resets the optional diagnostic
+    //! to {0, 0} for errors other than an unsupported palette size.
+    FilamentAsset* createInstancedAsset(const uint8_t* bytes, uint32_t numBytes,
+            FilamentInstance** instances, size_t numInstances, SkinningLimit* diagnostic);
+
     /**
      * Adds a new instance to the asset.
      *

@@ -28,6 +28,8 @@
 #include <gltfio_ext/MaterialProvider.h>
 #include <gltfio_ext/math.h>
 
+#include <private/filament/EngineEnums.h>
+
 #include <filament/Box.h>
 #include <filament/BufferObject.h>
 #include <filament/Camera.h>
@@ -323,7 +325,8 @@ struct FAssetLoader : AssetLoader {
 
     FFilamentAsset* createAsset(const uint8_t* bytes, uint32_t byteCount);
     FFilamentAsset* createInstancedAsset(const uint8_t* bytes, uint32_t byteCount,
-            FilamentInstance** instances, size_t numInstances);
+            FilamentInstance** instances, size_t numInstances,
+            SkinningLimit* diagnostic = nullptr);
     FilamentInstance* createInstance(FFilamentAsset* fAsset);
 
     static void destroy(FAssetLoader** loader) noexcept {
@@ -363,7 +366,7 @@ private:
     static void importSkins(FFilamentInstance* instance, const cgltf_data* srcAsset);
 
     // Methods used during the first traveral (creation of VertexBuffer, IndexBuffer, etc)
-    FFilamentAsset* createRootAsset(const cgltf_data* srcAsset);
+    std::unique_ptr<FFilamentAsset> createRootAsset(FFilamentAsset::SourceHandle source);
     void traversePrimitives(const cgltf_node* rootNode, FFilamentAsset* fAsset);
     void createPrimitives(const cgltf_node* node, const char* name, const mat4f& worldTransform,
             FFilamentAsset* fAsset);
@@ -423,7 +426,9 @@ FFilamentAsset* FAssetLoader::createAsset(const uint8_t* bytes, uint32_t const b
 }
 
 FFilamentAsset* FAssetLoader::createInstancedAsset(const uint8_t* bytes, uint32_t const byteCount,
-        FilamentInstance** instances, size_t const numInstances) {
+        FilamentInstance** instances, size_t const numInstances, SkinningLimit* diagnostic) {
+    if (diagnostic) *diagnostic = {};
+    mError = false;
     // This method can be used to load JSON or GLB. By using a default options struct, we are asking
     // cgltf to examine the magic identifier to determine which type of file is being loaded.
     cgltf_options options {};
@@ -447,33 +452,34 @@ FFilamentAsset* FAssetLoader::createInstancedAsset(const uint8_t* bytes, uint32_
     FixedCapacityVector<uint8_t> glbdata(byteCount);
     std::copy_n(bytes, byteCount, glbdata.data());
 
-    // The ownership of an allocated `sourceAsset` will be moved to FFilamentAsset::mSourceAsset.
-    cgltf_data* sourceAsset = nullptr;
-    cgltf_result const result = cgltf_parse(&options, glbdata.data(), byteCount, &sourceAsset);
-    if (result != cgltf_result_success) {
+    auto source = std::make_shared<FFilamentAsset::SourceAsset>();
+    cgltf_data* parsed = nullptr;
+    if (cgltf_parse(&options, glbdata.data(), byteCount, &parsed) != cgltf_result_success) {
         slog.e << "Unable to parse glTF file." << io::endl;
         return nullptr;
     }
+    source->hierarchy = parsed;
+    glbdata.swap(source->glbData);
 
-    FFilamentAsset* fAsset = createRootAsset(sourceAsset);
-    if (mError) {
-        delete fAsset;
-        fAsset = nullptr;
-        mError = false;
-        return nullptr;
-    }
-    glbdata.swap(fAsset->mSourceAsset->glbData);
-
-    createInstances(numInstances, fAsset);
-    if (mError) {
-        delete fAsset;
-        fAsset = nullptr;
-        mError = false;
-        return nullptr;
+    // This loader imports even unscened hierarchies. Only mesh nodes submit skinning to
+    // RenderableManager. Compare the full glTF count before narrowing or allocating GPU state.
+    for (cgltf_size i = 0; i < parsed->nodes_count; ++i) {
+        auto const& node = parsed->nodes[i];
+        if (node.mesh && node.skin && node.skin->joints_count > CONFIG_MAX_BONE_COUNT) {
+            if (diagnostic) *diagnostic = {node.skin->joints_count, CONFIG_MAX_BONE_COUNT};
+            slog.e << "Skin joints required=" << node.skin->joints_count
+                   << " limit=" << CONFIG_MAX_BONE_COUNT << io::endl;
+            return nullptr;
+        }
     }
 
-    std::copy_n(fAsset->mInstances.data(), numInstances, instances);
-    return fAsset;
+    auto asset = createRootAsset(std::move(source));
+    if (!asset || mError) return nullptr;
+    createInstances(numInstances, asset.get());
+    if (mError) return nullptr;
+
+    std::copy_n(asset->mInstances.data(), numInstances, instances);
+    return asset.release();
 }
 
 FilamentInstance* FAssetLoader::createInstance(FFilamentAsset* fAsset) {
@@ -496,7 +502,7 @@ FilamentInstance* FAssetLoader::createInstance(FFilamentAsset* fAsset) {
     // Create an instance object, which is a just a lightweight wrapper around a vector of
     // entities and an animator. The creation of animator is triggered from ResourceLoader
     // because it could require external bin data.
-    FFilamentInstance* instance = new FFilamentInstance(instanceRoot, fAsset);
+    auto instance = std::make_unique<FFilamentInstance>(instanceRoot, fAsset);
 
     // Check if the asset has variants.
     instance->mVariants.reserve(srcAsset->variants_count);
@@ -508,16 +514,15 @@ FilamentInstance* FAssetLoader::createInstance(FFilamentAsset* fAsset) {
 
     // For each scene root, recursively create all entities.
     for (const auto& pair : fAsset->mRootNodes) {
-        traverseEntities(pair.first, pair.second, instanceRoot, fAsset, instance);
+        traverseEntities(pair.first, pair.second, instanceRoot, fAsset, instance.get());
     }
 
-    importSkins(instance, srcAsset);
+    importSkins(instance.get(), srcAsset);
 
     // Now that all entities have been created, the instance can create the animator component.
     // Note that it may need to defer actual creation until external buffers are fully loaded.
     instance->createAnimator();
 
-    fAsset->mInstances.push_back(instance);
 
     // Bounding boxes are not shared because users might call recomputeBoundingBoxes() which can
     // be affected by entity transforms. However, upon instance creation we can safely copy over
@@ -526,10 +531,12 @@ FilamentInstance* FAssetLoader::createInstance(FFilamentAsset* fAsset) {
 
     mMaterialInstanceCache.flush(&instance->mMaterialInstances);
 
-    return instance;
+    fAsset->mInstances.push_back(instance.get());
+    return instance.release();
 }
 
-FFilamentAsset* FAssetLoader::createRootAsset(const cgltf_data* srcAsset) {
+std::unique_ptr<FFilamentAsset> FAssetLoader::createRootAsset(FFilamentAsset::SourceHandle source) {
+    auto const* srcAsset = source->hierarchy;
     FILAMENT_TRACING_CALL(FILAMENT_TRACING_CATEGORY_GLTFIO);
     #if !GLTFIO_EXT_DRACO_SUPPORTED
     for (cgltf_size i = 0; i < srcAsset->extensions_required_count; i++) {
@@ -541,13 +548,14 @@ FFilamentAsset* FAssetLoader::createRootAsset(const cgltf_data* srcAsset) {
     #endif
 
     mDummyBufferObject = nullptr;
-    FFilamentAsset* fAsset = new FFilamentAsset(&mEngine, mNameManager, &mEntityManager,
-            &mNodeManager, &mTrsTransformManager, srcAsset, static_cast<bool>(mLoaderExtended));
+    auto assetOwner = std::make_unique<FFilamentAsset>(&mEngine, mNameManager, &mEntityManager,
+            &mNodeManager, &mTrsTransformManager, std::move(source), bool(mLoaderExtended));
+    auto* fAsset = assetOwner.get();
 
     // It is not an error for a glTF file to have zero scenes.
     fAsset->mScenes.clear();
     if (srcAsset->scenes == nullptr) {
-        return fAsset;
+        return assetOwner;
     }
 
     // Create a single root node with an identity transform as a convenience to the client.
@@ -607,7 +615,8 @@ FFilamentAsset* FAssetLoader::createRootAsset(const cgltf_data* srcAsset) {
         fAsset->mResourceUris.push_back(uri.data());
     }
 
-    return preresolveTextures(fAsset, srcAsset);
+    preresolveTextures(fAsset, srcAsset);
+    return assetOwner;
 }
 
 void FAssetLoader::traversePrimitives(const cgltf_node* rootNode, FFilamentAsset* fAsset) {
@@ -2273,7 +2282,13 @@ FilamentAsset* AssetLoader::createAsset(uint8_t const* bytes, uint32_t const num
 
 FilamentAsset* AssetLoader::createInstancedAsset(const uint8_t* bytes, uint32_t const numBytes,
         FilamentInstance** instances, size_t const numInstances) {
-    return downcast(this)->createInstancedAsset(bytes, numBytes, instances, numInstances);
+    return createInstancedAsset(bytes, numBytes, instances, numInstances, nullptr);
+}
+
+FilamentAsset* AssetLoader::createInstancedAsset(const uint8_t* bytes, uint32_t const numBytes,
+        FilamentInstance** instances, size_t const numInstances, SkinningLimit* diagnostic) {
+    return downcast(this)->createInstancedAsset(bytes, numBytes, instances, numInstances,
+            diagnostic);
 }
 
 FilamentInstance* AssetLoader::createInstance(FilamentAsset* asset) {
@@ -2452,44 +2467,24 @@ bool extractSampler(const cgltf_animation_sampler* srcSampler,
         return false;
     }
 
-    // 根据路径类型确定每个关键帧的分量数
-    // TRANSLATION/SCALE: 3 (vec3)
-    // ROTATION: 4 (quaternion)
-    // WEIGHTS: 变长，取决于 morph target 数量
-    size_t componentsPerKeyframe = 0;
-    switch (pathType) {
-        case AnimationPathType::TRANSLATION:
-        case AnimationPathType::SCALE:
-            componentsPerKeyframe = 3;
-            break;
-        case AnimationPathType::ROTATION:
-            componentsPerKeyframe = 4;
-            break;
-        case AnimationPathType::WEIGHTS:
-            // 对于 morph weights，直接使用 accessor 的分量数
-            componentsPerKeyframe = outputAccessor->count / inputAccessor->count;
-            break;
+    // SCALAR weight accessor counts include every target and both cubic tangents.
+    // Vector accessor counts include the tangent records, but not the vector width.
+    size_t const width = pathType == AnimationPathType::WEIGHTS ? 1u :
+            pathType == AnimationPathType::ROTATION ? 4u : 3u;
+    size_t const records = srcSampler->interpolation == cgltf_interpolation_type_cubic_spline
+            ? 3u : 1u;
+    if (outputAccessor->count % inputAccessor->count != 0 ||
+            outputAccessor->count / inputAccessor->count % records != 0 ||
+            (width != 1 && outputAccessor->count / inputAccessor->count != records) ||
+            cgltf_num_components(outputAccessor->type) != width ||
+            outputAccessor->count > std::numeric_limits<size_t>::max() / width) {
+        return false;
     }
-
-    // CUBICSPLINE 插值需要 3 倍数据（in-tangent, value, out-tangent）
-    size_t expectedCount = inputAccessor->count * componentsPerKeyframe;
-    if (srcSampler->interpolation == cgltf_interpolation_type_cubic_spline) {
-        expectedCount *= 3;
-    }
-
-    // 使用 expectedCount 来分配内存，避免对 WEIGHTS 类型重复计算导致扩容错误
-    // 对于 WEIGHTS: outputAccessor->count 已经是总数据量，不需要再乘以 componentsPerKeyframe
+    size_t const expectedCount = outputAccessor->count * width;
     dstSampler->values.resize(expectedCount);
-    numFloats = cgltf_accessor_unpack_floats(
-        outputAccessor,
-        dstSampler->values.data(),
-        expectedCount
-    );
-
-    if (numFloats != expectedCount) {
-        slog.w << "Animation sampler output count mismatch: expected "
-               << expectedCount << ", got " << numFloats << io::endl;
-        // 不返回 false，允许继续，但数据可能不完整
+    if (cgltf_accessor_unpack_floats(outputAccessor, dstSampler->values.data(), expectedCount)
+            != expectedCount) {
+        return false;
     }
 
     // 3. 设置插值类型

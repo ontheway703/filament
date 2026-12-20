@@ -208,6 +208,9 @@ joint，并由内嵌动画驱动该 joint；327 / 512 的 GPU smoke 因此会实
 
 **功能**：验证同一 `FilamentAsset` 预创建的多个 `FilamentInstance` 可以作为独立运行时实例使用，且资产仍是实例实体的唯一销毁边界。
 
+- `SkinningBudgetCountsOnlyUsedPalettes` 用实际蒙皮和未引用的超限声明检查编译上限及可恢复失败
+- `CubicSplineUsesSecondsForEveryPath` 对照内外部非均匀关键帧，检查平移、缩放、旋转和形变数据长度
+- `DiagnosticsAndReplacementKeepOnlyUniqueChannels` 检查逐片段歧义、缺失、重名及冲突，校验拒绝后原动画和索引
 - `PartialClipAfterReleaseUsesOriginalTransform` 恢复部分通道未覆盖的初始变换
 - `StepBoundariesAndSingleKeyChannels` 检查阶梯插值边界与单键通道
 - `UnboundChannelsDoNotPublishPlayableClips` 拒绝没有有效绑定的片段

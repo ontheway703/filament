@@ -31,6 +31,38 @@
       "include_mesh": true,
       "animations": ["BoneLimit"],
       "animation_duration_seconds": 1.0
+    },
+    {
+      "file": "skin-256.glb",
+      "sha256": "0dd82c3aefb2a1da79bd66ac4f2927aea3549b1a6e47039c06c1ed7b4d963ea2",
+      "joint_count": 256,
+      "include_mesh": true
+    },
+    {
+      "file": "skin-257.glb",
+      "sha256": "950ff833eb7c31c1c2dea838b140bcb4e7ff09b59c88160f3ad74aa6b35e1518",
+      "joint_count": 257,
+      "include_mesh": true
+    },
+    {
+      "file": "skin-513.glb",
+      "sha256": "d0501a26bc329d957fa0398e4a0da1abb3ec68ae411a7b9ab6b4a9cbbbcc77e6",
+      "joint_count": 513,
+      "include_mesh": true
+    },
+    {
+      "file": "skin-513-unused.glb",
+      "sha256": "517a5d161fc8701219ddd1fa5f1bbf34ad0b38d0ab3506629a50fb64c03c5084",
+      "joint_count": 513,
+      "include_mesh": true,
+      "variant": "unused"
+    },
+    {
+      "file": "skin-24-duplicates.glb",
+      "sha256": "e52804d0141a4f05b0c222572d0020ef05c2101bccb819bd37323a1e1a4b06de",
+      "joint_count": 24,
+      "include_mesh": true,
+      "variant": "duplicates"
     }
   ]
 }
