@@ -1134,36 +1134,23 @@ void ResourceLoader::Impl::computeTangents(FFilamentAsset* asset) {
     for (size_t i = 0, n = asset->mSourceAsset->hierarchy->meshes_count; i < n; ++i) {
         const cgltf_mesh& mesh = asset->mSourceAsset->hierarchy->meshes[i];
         const FixedCapacityVector<Primitive>& prims = asset->mMeshCache[i];
-        if (0 == mesh.weights_count) {
-            continue;
-        }
-        for (cgltf_size pindex = 0, pcount = mesh.primitives_count; pindex < pcount; ++pindex) {
+        // Default weights are optional and can be overridden by a node. Iterate only
+        // primitives actually loaded for this scene, including shared mesh instances.
+        for (size_t pindex = 0; pindex < prims.size(); ++pindex) {
             const cgltf_primitive& prim = mesh.primitives[pindex];
             MorphTargetBuffer* const tb = prims[pindex].morphTargetBuffer;
-            if (!tb) {
+            if (!tb || prim.type != cgltf_primitive_type_triangles) {
                 continue;
             }
-            uint32_t const morphTargetOffset = prims[pindex].morphTargetOffset;
-            const cgltf_size tcount = std::min(prim.targets_count, (cgltf_size) MAX_MORPH_TARGETS);
-            for (cgltf_size tindex = 0; tindex < tcount; ++tindex) {
-                const cgltf_morph_target& target = prim.targets[tindex];
-                bool hasNormals = false;
-                for (cgltf_size aindex = 0; aindex < target.attributes_count; aindex++) {
-                    const cgltf_attribute& attribute = target.attributes[aindex];
-                    const cgltf_attribute_type atype = attribute.type;
-                    if (atype != cgltf_attribute_type_tangent) {
-                        continue;
-                    }
-                    hasNormals = true;
-                    jobParams.emplace_back(Params { { &prim, (int) tindex },
-                                                    { nullptr, tb, morphTargetOffset, (uint8_t) pindex } });
-                    break;
-                }
-                // Generate flat normals if necessary.
-                if (!hasNormals && prim.material && !prim.material->unlit) {
-                    jobParams.emplace_back(Params { { &prim, (int) tindex },
-                                                    { nullptr, tb, morphTargetOffset, (uint8_t) pindex } });
-                }
+            // A missing glTF material uses the default lit material.
+            if (prim.material && prim.material->unlit) {
+                continue;
+            }
+            const uint32_t offset = prims[pindex].morphTargetOffset;
+            const cgltf_size count = std::min(prim.targets_count, (cgltf_size) MAX_MORPH_TARGETS);
+            for (cgltf_size index = 0; index < count; ++index) {
+                jobParams.emplace_back(Params { { &prim, (int) index },
+                        { nullptr, tb, offset, (uint8_t) pindex } });
             }
         }
     }
@@ -1184,7 +1171,9 @@ void ResourceLoader::Impl::computeTangents(FFilamentAsset* asset) {
                 TangentsJob::run(pptr);
             }
         }
-        js->runAndWait(parent);
+        if (parent) {
+            js->runAndWait(parent);
+        }
     }
 
     // Finally, upload quaternions to the GPU from the main thread.

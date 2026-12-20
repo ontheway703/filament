@@ -330,16 +330,12 @@ MaterialInstance* UbershaderProvider::createMaterialInstance(MaterialKey* config
         return (supportedFeatures & archiveFeatureBit(id)) != 0;
     };
 
-    if (needsTexture(ArchiveFeatureId::ClearCoatTexture)) {
-        mi->setParameter("clearCoatMap", mDummyTexture, sampler);
-    }
-
-    if (needsTexture(ArchiveFeatureId::ClearCoatRoughnessTexture)) {
-        mi->setParameter("clearCoatRoughnessMap", mDummyTexture, sampler);
-    }
-
-    if (needsTexture(ArchiveFeatureId::ClearCoatNormalTexture)) {
-        mi->setParameter("clearCoatNormalMap", mDummyTexture, sampler);
+    // Some variants omit clear-coat shading but still declare its samplers.
+    // Initialize the actual interface before applying any texture bindings.
+    for (auto const* name : {"clearCoatMap", "clearCoatRoughnessMap", "clearCoatNormalMap"}) {
+        if (material->hasParameter(name)) {
+            mi->setParameter(name, mDummyTexture, sampler);
+        }
     }
 
     if (needsTexture(ArchiveFeatureId::VolumeThicknessTexture)) {

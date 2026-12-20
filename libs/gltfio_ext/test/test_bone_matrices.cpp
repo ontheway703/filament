@@ -14,25 +14,7 @@
  * limitations under the License.
  */
 
-/**
- * 骨骼矩阵测试 - updateBoneMatrices / resetBoneMatrices
- * Tests for Animator bone matrix update functionality
- *
- * ⚠️ 重要说明：NOOP backend 限制
- *
- * 这些测试在 NOOP backend 下无法实际执行，因为 ecorche 模型有 327 个骨骼，
- * 每次 updateBoneMatrices() 会向 backend 发送大量命令（327 * setBones），
- * 即使配置 96MB circular buffer 也会溢出。
- *
- * 测试保留的目的：
- * 1. 作为 API 使用示例和文档
- * 2. 如果将来有更小的骨骼模型（如 5-10 骨骼）可以启用
- * 3. 如果在真实 backend（非 NOOP）下运行，可以启用
- *
- * 当前状态：所有测试标记为 GTEST_SKIP()
- */
-
-#include <gtest/gtest.h>
+#include "materials/uberarchive.h"
 
 #include <gltfio_ext/Animator.h>
 #include <gltfio_ext/AssetLoader.h>
@@ -44,10 +26,10 @@
 #include <filament/RenderableManager.h>
 #include <filament/TransformManager.h>
 
-#include <utils/NameComponentManager.h>
 #include <utils/EntityManager.h>
+#include <utils/NameComponentManager.h>
 
-#include "materials/uberarchive.h"
+#include <gtest/gtest.h>
 
 #include <fstream>
 #include <vector>
@@ -76,7 +58,7 @@ static std::vector<uint8_t> readBinaryFile(const char* path) {
  *
  * 关键配置：
  * - commandBufferSizeMB = 96：防止 ecorche 327 骨骼导致的 circular buffer overflow
- * - minCommandBufferSizeMB = 48：确保最小容量
+ * - minCommandBufferSizeMB = 16：保留多帧容量
  */
 class BoneMatricesTest : public ::testing::Test {
 protected:
@@ -84,9 +66,9 @@ protected:
         // 创建 Filament Engine，配置大容量 buffer
         Engine::Config engineConfig;
         engineConfig.commandBufferSizeMB = 96;       // 足够容纳 327 骨骼的命令
-        engineConfig.minCommandBufferSizeMB = 48;    // 最小容量
+        engineConfig.minCommandBufferSizeMB = 16;
 
-        mEngine = Engine::create(Engine::Backend::NOOP, nullptr, &engineConfig);
+        mEngine = Engine::create(Engine::Backend::NOOP, nullptr, nullptr, &engineConfig);
         ASSERT_NE(mEngine, nullptr);
 
         // 创建 NameComponentManager（必需，用于骨骼名称映射）
@@ -174,23 +156,16 @@ protected:
  * Test 1: 验证 updateBoneMatrices() 在大 buffer 配置下不会崩溃
  */
 TEST_F(BoneMatricesTest, UpdateBoneMatricesWithLargeBuffer) {
-    GTEST_SKIP() << "NOOP backend limitation: ecorche 327 bones cause circular buffer overflow.\n"
-                 << "Even with 96MB buffer, updateBoneMatrices() fills the command queue.\n"
-                 << "This test can be enabled with:\n"
-                 << "  - A smaller skeleton model (5-10 bones)\n"
-                 << "  - A real backend (OpenGL/Metal/Vulkan)";
-
     // 加载网格资产
     auto meshData = readBinaryFile("ecorche_full.glb");
     auto animData = readBinaryFile("ecorche_animation_only.glb");
 
-    if (meshData.empty() || animData.empty()) {
-        GTEST_SKIP() << "Test assets not found";
-    }
+    ASSERT_FALSE(meshData.empty());
+    ASSERT_FALSE(animData.empty());
 
     FilamentAsset* meshAsset = mLoader->createAsset(meshData.data(), meshData.size());
     ASSERT_NE(meshAsset, nullptr);
-    mResourceLoader->loadResources(meshAsset);
+    ASSERT_TRUE(mResourceLoader->loadResources(meshAsset));
 
     // 加载外部动画
     auto animAsset = mLoader->loadAnimationAsset(animData.data(), animData.size());
@@ -208,7 +183,7 @@ TEST_F(BoneMatricesTest, UpdateBoneMatricesWithLargeBuffer) {
     ASSERT_GT(animNames.size(), 0);
 
     // 播放动画
-    animator->applyAnimation("test_source", animNames[0].c_str(), 1.0f);
+    ASSERT_TRUE(animator->applyAnimation("test_source", animNames[0].c_str(), 1.0f));
 
     // 关键测试：调用 updateBoneMatrices() 应该不会崩溃
     // 之前因为 circular buffer 太小而无法调用，现在配置了 96MB buffer
@@ -223,19 +198,16 @@ TEST_F(BoneMatricesTest, UpdateBoneMatricesWithLargeBuffer) {
  * Test 2: 验证 resetBoneMatrices() 功能
  */
 TEST_F(BoneMatricesTest, ResetBoneMatricesAfterAnimation) {
-    GTEST_SKIP() << "NOOP backend limitation: See UpdateBoneMatricesWithLargeBuffer";
-
     // 加载测试资产
     auto meshData = readBinaryFile("ecorche_full.glb");
     auto animData = readBinaryFile("ecorche_animation_only.glb");
 
-    if (meshData.empty() || animData.empty()) {
-        GTEST_SKIP() << "Test assets not found";
-    }
+    ASSERT_FALSE(meshData.empty());
+    ASSERT_FALSE(animData.empty());
 
     FilamentAsset* meshAsset = mLoader->createAsset(meshData.data(), meshData.size());
     ASSERT_NE(meshAsset, nullptr);
-    mResourceLoader->loadResources(meshAsset);
+    ASSERT_TRUE(mResourceLoader->loadResources(meshAsset));
 
     auto animAsset = mLoader->loadAnimationAsset(animData.data(), animData.size());
     ASSERT_NE(animAsset, nullptr);
@@ -250,7 +222,7 @@ TEST_F(BoneMatricesTest, ResetBoneMatricesAfterAnimation) {
     ASSERT_GT(animNames.size(), 0);
 
     // 播放动画并更新骨骼矩阵
-    animator->applyAnimation("test_source", animNames[0].c_str(), 1.0f);
+    ASSERT_TRUE(animator->applyAnimation("test_source", animNames[0].c_str(), 1.0f));
     EXPECT_NO_THROW(animator->updateBoneMatrices());
 
     // 重置骨骼矩阵（返回到单位矩阵/T-pose）
@@ -265,19 +237,16 @@ TEST_F(BoneMatricesTest, ResetBoneMatricesAfterAnimation) {
  * Test 3: 验证动画播放后的骨骼矩阵更新
  */
 TEST_F(BoneMatricesTest, BoneMatricesUpdateAfterAnimation) {
-    GTEST_SKIP() << "NOOP backend limitation: See UpdateBoneMatricesWithLargeBuffer";
-
     // 加载测试资产
     auto meshData = readBinaryFile("ecorche_full.glb");
     auto animData = readBinaryFile("ecorche_animation_only.glb");
 
-    if (meshData.empty() || animData.empty()) {
-        GTEST_SKIP() << "Test assets not found";
-    }
+    ASSERT_FALSE(meshData.empty());
+    ASSERT_FALSE(animData.empty());
 
     FilamentAsset* meshAsset = mLoader->createAsset(meshData.data(), meshData.size());
     ASSERT_NE(meshAsset, nullptr);
-    mResourceLoader->loadResources(meshAsset);
+    ASSERT_TRUE(mResourceLoader->loadResources(meshAsset));
 
     auto animAsset = mLoader->loadAnimationAsset(animData.data(), animData.size());
     ASSERT_NE(animAsset, nullptr);
@@ -295,7 +264,7 @@ TEST_F(BoneMatricesTest, BoneMatricesUpdateAfterAnimation) {
     float times[] = {0.0f, 0.5f, 1.0f, 1.5f};
 
     for (float time : times) {
-        animator->applyAnimation("test_source", animNames[0].c_str(), time);
+        ASSERT_TRUE(animator->applyAnimation("test_source", animNames[0].c_str(), time));
 
         // 每次播放后都可以安全调用 updateBoneMatrices
         EXPECT_NO_THROW(animator->updateBoneMatrices())
@@ -310,19 +279,16 @@ TEST_F(BoneMatricesTest, BoneMatricesUpdateAfterAnimation) {
  * Test 4: 验证重复调用 resetBoneMatrices 的稳定性
  */
 TEST_F(BoneMatricesTest, RepeatedResetBoneMatrices) {
-    GTEST_SKIP() << "NOOP backend limitation: See UpdateBoneMatricesWithLargeBuffer";
-
     // 加载测试资产
     auto meshData = readBinaryFile("ecorche_full.glb");
     auto animData = readBinaryFile("ecorche_animation_only.glb");
 
-    if (meshData.empty() || animData.empty()) {
-        GTEST_SKIP() << "Test assets not found";
-    }
+    ASSERT_FALSE(meshData.empty());
+    ASSERT_FALSE(animData.empty());
 
     FilamentAsset* meshAsset = mLoader->createAsset(meshData.data(), meshData.size());
     ASSERT_NE(meshAsset, nullptr);
-    mResourceLoader->loadResources(meshAsset);
+    ASSERT_TRUE(mResourceLoader->loadResources(meshAsset));
 
     auto animAsset = mLoader->loadAnimationAsset(animData.data(), animData.size());
     ASSERT_NE(animAsset, nullptr);
@@ -337,7 +303,7 @@ TEST_F(BoneMatricesTest, RepeatedResetBoneMatrices) {
     ASSERT_GT(animNames.size(), 0);
 
     // 播放动画
-    animator->applyAnimation("test_source", animNames[0].c_str(), 1.0f);
+    ASSERT_TRUE(animator->applyAnimation("test_source", animNames[0].c_str(), 1.0f));
     animator->updateBoneMatrices();
 
     // 多次重置应该是安全的
@@ -354,19 +320,16 @@ TEST_F(BoneMatricesTest, RepeatedResetBoneMatrices) {
  * Test 5: 验证 updateBoneMatrices 和 resetBoneMatrices 的交替调用
  */
 TEST_F(BoneMatricesTest, AlternateUpdateAndReset) {
-    GTEST_SKIP() << "NOOP backend limitation: See UpdateBoneMatricesWithLargeBuffer";
-
     // 加载测试资产
     auto meshData = readBinaryFile("ecorche_full.glb");
     auto animData = readBinaryFile("ecorche_animation_only.glb");
 
-    if (meshData.empty() || animData.empty()) {
-        GTEST_SKIP() << "Test assets not found";
-    }
+    ASSERT_FALSE(meshData.empty());
+    ASSERT_FALSE(animData.empty());
 
     FilamentAsset* meshAsset = mLoader->createAsset(meshData.data(), meshData.size());
     ASSERT_NE(meshAsset, nullptr);
-    mResourceLoader->loadResources(meshAsset);
+    ASSERT_TRUE(mResourceLoader->loadResources(meshAsset));
 
     auto animAsset = mLoader->loadAnimationAsset(animData.data(), animData.size());
     ASSERT_NE(animAsset, nullptr);
@@ -383,7 +346,7 @@ TEST_F(BoneMatricesTest, AlternateUpdateAndReset) {
     // 交替调用 update 和 reset
     for (int cycle = 0; cycle < 3; cycle++) {
         // 播放动画并更新
-        animator->applyAnimation("test_source", animNames[0].c_str(), static_cast<float>(cycle) * 0.5f);
+        ASSERT_TRUE(animator->applyAnimation("test_source", animNames[0].c_str(), static_cast<float>(cycle) * 0.5f));
         EXPECT_NO_THROW(animator->updateBoneMatrices())
             << "updateBoneMatrices() in cycle " << cycle;
 

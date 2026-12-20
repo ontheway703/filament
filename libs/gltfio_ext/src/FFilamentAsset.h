@@ -44,6 +44,8 @@
 #include <utils/Hash.h>
 
 #include <math/mat4.h>
+#include <math/quat.h>
+#include <math/vec3.h>
 
 #include <cgltf.h>
 #include <tsl/robin_map.h>
@@ -277,6 +279,14 @@ struct FFilamentAsset : public FilamentAsset {
     utils::FixedCapacityVector<utils::CString> mScenes;
     Aabb mBoundingBox;
     utils::Entity mRoot;
+    // Bind values are shared. Node indices resolve through each instance's own entity map.
+    struct BindTransform {
+        size_t node;
+        math::float3 translation;
+        math::quatf rotation;
+        math::float3 scale;
+    };
+    std::vector<BindTransform> mBindTransforms;
     std::vector<FFilamentInstance*> mInstances;
     Wireframe* mWireframe = nullptr;
 

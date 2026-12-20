@@ -590,11 +590,6 @@ void Animator::resetBoneMatrices() {
 }
 
 bool Animator::resetToBindPose() {
-    // Check if source data is available
-    if (!mImpl->asset->mSourceAsset || !mImpl->asset->mSourceAsset->hierarchy) {
-        return false;
-    }
-
     // If this is a single-instance animator, then reset only this instance.
     if (mImpl->instance) {
         return mImpl->resetToBindPose(mImpl->instance);
@@ -921,72 +916,20 @@ void AnimatorImpl::resetBoneMatrices(FFilamentInstance* instance) {
 }
 
 bool AnimatorImpl::resetToBindPose(FFilamentInstance* instance) {
-    // Verify source data is available
-    if (!asset->mSourceAsset || !asset->mSourceAsset->hierarchy) {
-        return false;
-    }
-
-    cgltf_data* sourceData = asset->mSourceAsset->hierarchy;
-    const cgltf_node* nodes = sourceData->nodes;
-    const size_t nodeCount = sourceData->nodes_count;
-
     TransformManager& tm = *transformManager;
     TrsTransformManager& trs = *trsTransformManager;
-
-    // Open transform transaction to batch updates
     tm.openLocalTransformTransaction();
-
-    // Reset all node transforms to their original values from the glTF file
-    for (size_t i = 0; i < nodeCount; ++i) {
-        // Get entity from nodeMap using index
-        if (i >= instance->mNodeMap.size()) continue;
-
-        Entity entity = instance->mNodeMap[i];
-        if (!entity) continue;
-
-        const cgltf_node& sourceNode = nodes[i];
-
-        auto trsNode = trs.getInstance(entity);
+    // Restoring just the visible matrix leaves stale components for the next partial channel.
+    for (auto const& pose : asset->mBindTransforms) {
+        Entity const entity = instance->mNodeMap[pose.node];
+        auto const trsNode = trs.getInstance(entity);
         if (!trsNode) {
-            continue;  // Skip nodes that don't have TRS component
+            continue;
         }
+        trs.setTranslation(trsNode, pose.translation);
+        trs.setRotation(trsNode, pose.rotation);
+        trs.setScale(trsNode, pose.scale);
 
-        // Read original TRS values from cgltf_node
-        float3 translation{0.0f};
-        quatf rotation{1.0f, 0.0f, 0.0f, 0.0f};  // Identity quaternion
-        float3 scale{1.0f};
-
-        if (sourceNode.has_translation) {
-            translation = float3{
-                sourceNode.translation[0],
-                sourceNode.translation[1],
-                sourceNode.translation[2]
-            };
-        }
-
-        if (sourceNode.has_rotation) {
-            rotation = quatf{
-                sourceNode.rotation[3],  // w (real part)
-                sourceNode.rotation[0],  // x
-                sourceNode.rotation[1],  // y
-                sourceNode.rotation[2]   // z
-            };
-        }
-
-        if (sourceNode.has_scale) {
-            scale = float3{
-                sourceNode.scale[0],
-                sourceNode.scale[1],
-                sourceNode.scale[2]
-            };
-        }
-
-        // Reset TrsTransformManager to bind pose
-        trs.setTranslation(trsNode, translation);
-        trs.setRotation(trsNode, rotation);
-        trs.setScale(trsNode, scale);
-
-        // Sync TRS → TransformManager (same as applyAnimation line 772)
         auto node = tm.getInstance(entity);
         if (node) {
             tm.setTransform(node, trs.getTransform(trsNode));

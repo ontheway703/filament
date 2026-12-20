@@ -291,7 +291,17 @@ add_custom_command(
 
 list(APPEND GLTF_TEST_FILES ${GLTFIO_EXT_GENERATED_FIXTURES})
 
-add_custom_target(test_gltfio_ext_files DEPENDS ${GLTF_TEST_FILES})
+set(MORPH_PANELS
+        "${CMAKE_CURRENT_BINARY_DIR}/panel-omitted.glb"
+        "${CMAKE_CURRENT_BINARY_DIR}/panel-zero.glb"
+        "${CMAKE_CURRENT_BINARY_DIR}/panel-authored.glb")
+set(MORPH_PANEL_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/generate_morph_panels.py")
+add_custom_command(
+        OUTPUT ${MORPH_PANELS}
+        COMMAND ${Python3_EXECUTABLE} ${MORPH_PANEL_SCRIPT} ${CMAKE_CURRENT_BINARY_DIR}
+        DEPENDS ${MORPH_PANEL_SCRIPT}
+        VERBATIM)
+add_custom_target(test_gltfio_ext_files DEPENDS ${GLTF_TEST_FILES} ${MORPH_PANELS})
 
 # The following tests rely on private APIs that are stripped
 # away in Release builds

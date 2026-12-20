@@ -139,6 +139,59 @@ protected:
     std::vector<Scene*> mScenes;
 };
 
+TEST_F(InstanceLifecycleTest, PartialClipAfterReleaseUsesOriginalTransform) {
+    for (auto const* file : {"panel-omitted.glb", "panel-zero.glb", "panel-authored.glb"}) {
+        SCOPED_TRACE(file);
+        auto bytes = readBinaryFile(file);
+        ASSERT_FALSE(bytes.empty());
+        std::array<FilamentInstance*, 2> instances = {};
+        auto* asset = createAsset(bytes, instances.data(), instances.size());
+        ASSERT_NE(asset, nullptr);
+        ASSERT_TRUE(mResourceLoader->loadResources(asset));
+        auto* a = instances[0]->getAnimator();
+        auto* b = instances[1]->getAnimator();
+        ASSERT_TRUE(a && b);
+        ASSERT_EQ(a->getAnimationCount(), 3u);
+        asset->releaseSourceData();
+        auto& tm = mEngine->getTransformManager();
+        auto& rm = mEngine->getRenderableManager();
+        auto findPanel = [&](FilamentInstance* instance) {
+            for (size_t i = 0; i < instance->getEntityCount(); ++i) {
+                Entity const entity = instance->getEntities()[i];
+                auto* name = asset->getName(entity);
+                if (name && std::string(name) == "Panel") return entity;
+            }
+            return Entity{};
+        };
+        auto const panel = findPanel(instances[0]);
+        auto const control = findPanel(instances[1]);
+        ASSERT_TRUE(panel && control);
+        auto const first = tm.getInstance(panel);
+        auto const second = tm.getInstance(control);
+        ASSERT_TRUE(first && second);
+        EXPECT_EQ(rm.getPrimitiveCount(rm.getInstance(panel)), 2u);
+        EXPECT_EQ(rm.getMorphTargetBuffer(rm.getInstance(panel)),
+                rm.getMorphTargetBuffer(rm.getInstance(control)));
+        b->applyAnimation(1, 1.0f);
+        auto const expected = tm.getTransform(second);
+        EXPECT_NEAR(expected[0].y, 0.5f, 0.00001f);
+        for (int iteration = 0; iteration < 20; ++iteration) {
+            a->applyAnimation(0, 1.0f);
+            EXPECT_NEAR(tm.getTransform(first)[3].x, 0.4f, 0.00001f);
+            a->applyAnimation(2, float(iteration % 2));
+            instances[0]->resetMorphWeights();
+            ASSERT_TRUE(a->resetToBindPose());
+            a->applyAnimation(1, 1.0f);
+            for (int column = 0; column < 4; ++column) {
+                for (int row = 0; row < 4; ++row) {
+                    EXPECT_FLOAT_EQ(tm.getTransform(first)[column][row], expected[column][row]);
+                    EXPECT_FLOAT_EQ(tm.getTransform(second)[column][row], expected[column][row]);
+                }
+            }
+        }
+    }
+}
+
 TEST_F(InstanceLifecycleTest, SharedTargetsIndependentAnimators) {
     auto bytes = readBinaryFile("AnimatedMorphCube.glb");
     ASSERT_FALSE(bytes.empty());

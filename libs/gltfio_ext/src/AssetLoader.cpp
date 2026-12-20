@@ -711,6 +711,10 @@ void FAssetLoader::traverseEntities(const cgltf_node* node, SceneMask const scen
             float3 const* translation =
                     reinterpret_cast<float3 const*>(&currentNode->translation[0]);
             mTrsTransformManager.create(entity, *translation, *rotation, *scale);
+            if (fAsset->mInstances.empty()) {
+                fAsset->mBindTransforms.push_back({
+                        size_t(currentNode - srcAsset->nodes), *translation, *rotation, *scale });
+            }
             localTransform = composeMatrix(*translation, *rotation, *scale);
         }
 
