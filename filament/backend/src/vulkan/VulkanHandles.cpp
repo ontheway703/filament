@@ -28,6 +28,7 @@
 
 #include <utils/compiler.h> // UTILS_FALLTHROUGH
 #include <utils/CString.h>
+#include <utils/FixedCapacityVector.h>
 #include <utils/Panic.h>    // ASSERT_POSTCONDITION
 
 using namespace bluevk;
@@ -74,6 +75,9 @@ void clampToFramebuffer(VkRect2D* rect, uint32_t fbWidth, uint32_t fbHeight) {
 template<typename Bitmask>
 inline void fromStageFlags(backend::ShaderStageFlags stage, descriptor_binding_t binding,
         Bitmask& mask) {
+    if (UTILS_UNLIKELY(binding >= fvkutils::getFragmentStageShift<Bitmask>())) {
+        return;
+    }
     if ((bool) (stage & ShaderStageFlags::VERTEX)) {
         mask.set(binding + fvkutils::getVertexStageShift<Bitmask>());
     }
@@ -143,7 +147,7 @@ fvkmemory::resource_ptr<VulkanTexture> initMsaaTexture(
         fvkmemory::resource_ptr<VulkanTexture> texture, VkDevice device,
         VkPhysicalDevice physicalDevice, VulkanContext const& context, VmaAllocator allocator,
         VulkanCommands* commands, fvkmemory::ResourceManager* resManager, uint8_t levels,
-        uint8_t samples, VulkanStagePool& stagePool) {
+        uint8_t samples, VulkanStagePool& stagePool, VulkanSmallImagePool const& smallImagePool) {
     assert_invariant(texture);
     auto msTexture = texture->getSidecar();
     if (UTILS_UNLIKELY(!msTexture)) {
@@ -154,7 +158,8 @@ fvkmemory::resource_ptr<VulkanTexture> initMsaaTexture(
 
         msTexture = resource_ptr<VulkanTexture>::construct(resManager, device, physicalDevice,
                 context, allocator, resManager, commands, texture->target, levels, texture->format,
-                samples, texture->width, texture->height, texture->depth, usage, stagePool);
+                samples, texture->width, texture->height, texture->depth, usage, stagePool,
+                smallImagePool);
         texture->setSidecar(msTexture);
     }
     return msTexture;
@@ -183,8 +188,10 @@ VulkanDescriptorSetLayout::Bitmask VulkanDescriptorSetLayout::Bitmask::fromLayou
 }
 
 VulkanDescriptorSet::~VulkanDescriptorSet() {
-    for (auto setBundle: mSets) {
-        if (setBundle.onRecycleFn) {
+    for (auto const& setBundle: mSets) {
+        // recycleRetiredSets() may have already returned this VkDescriptorSet to the pool (and
+        // nulled out vkSet).
+        if (setBundle.vkSet != VK_NULL_HANDLE && setBundle.onRecycleFn) {
             setBundle.onRecycleFn(this);
         }
     }
@@ -197,22 +204,26 @@ VulkanDescriptorSet::VulkanDescriptorSet(fvkmemory::resource_ptr<VulkanDescripto
       uniqueDynamicUboCount(layout->count.dynamicUbo),
       mLayout(layout),
       mCurrentSetIndex(0) {
-    addNewSet(vkSet, std::move(onRecycleFn));
+    // There are no older sets to recycle yet, so this does not go through addNewSet().
+    mSets.push_back({ vkSet, std::move(onRecycleFn) });
 }
 
-void VulkanDescriptorSet::referencedBy(VulkanCommandBuffer& commands) {
+void VulkanDescriptorSet::referencedBy(VulkanCommandBuffer& commands,
+        fvkutils::CommandBufferAgeCounter const& ageCounter) {
     // This will store an age associated with this command buffer into the VulkanBuffer, which
     // will allow us to determine whether a barrier is necessary or not.
-    mUboMask.forEachSetBit([this, &commands](size_t index) {
-        auto& res = mResources[index];
-        fvkmemory::resource_ptr<VulkanBufferObject> bo =
-                fvkmemory::resource_ptr<VulkanBufferObject>::cast((VulkanBufferObject*) res.get());
-        bo->referencedBy(commands);
+    mUboMask.forEachSetBit([this, &commands, &ageCounter](size_t index) {
+        // delibrately not ref-counted to save some cycles.
+        auto* bo = static_cast<VulkanBufferObject*>(mResources[index].get());
+        bo->referencedBy(commands, ageCounter);
     });
-    mSets[mCurrentSetIndex].fenceStatus = commands.getFenceStatus();
+    // The VkDescriptorSet cannot be recycled until this command buffer has completed.
+    ageCounter.markInFlight(mSets[mCurrentSetIndex].ages, commands.age());
 }
 
-void VulkanDescriptorSet::gc() {
+
+void VulkanDescriptorSet::recycleRetiredSets(
+        fvkutils::CommandBufferAgeCounter const& ageCounter) {
     size_t empty = 0;
     for (auto& setBundle: mSets) {
         assert_invariant(setBundle.onRecycleFn);
@@ -220,10 +231,14 @@ void VulkanDescriptorSet::gc() {
             empty++;
             continue;
         }
-        if (setBundle.fenceStatus && setBundle.fenceStatus->getStatus() == VK_SUCCESS) {
+        // The GPU may still be using the set if any command buffer that bound it is recording or
+        // executing. A set that was never bound has no ages, so it is recycled right away. This is
+        // only safe because the caller (addNewSet()) is about to replace the current set, see the
+        // declaration.
+        if (!ageCounter.isInFlight(setBundle.ages)) {
             setBundle.onRecycleFn(this);
             setBundle.vkSet = VK_NULL_HANDLE;
-            setBundle.fenceStatus = {};
+            setBundle.ages = {};
             empty++;
         }
     }
@@ -235,7 +250,7 @@ void VulkanDescriptorSet::gc() {
                 retainedSets.push_back({
                     setBundle.vkSet,
                     std::move(setBundle.onRecycleFn),
-                    std::move(setBundle.fenceStatus)
+                    setBundle.ages,
                 });
             }
         }
@@ -243,8 +258,9 @@ void VulkanDescriptorSet::gc() {
     }
 }
 
-void VulkanDescriptorSet::addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn) {
-    gc();
+void VulkanDescriptorSet::addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn,
+        fvkutils::CommandBufferAgeCounter const& ageCounter) {
+    recycleRetiredSets(ageCounter);
     mCurrentSetIndex = mSets.size();
     mSets.push_back({ vkSet, std::move(onRecycleFn) });
 }
@@ -306,7 +322,8 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
         VulkanContext const& context, fvkmemory::ResourceManager* resourceManager,
         VmaAllocator allocator, VulkanCommands* commands, uint32_t width, uint32_t height,
         uint8_t samples, VulkanAttachment color[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT],
-        VulkanAttachment depthStencil, VulkanStagePool& stagePool, uint8_t layerCount)
+        VulkanAttachment depthStencil, VulkanStagePool& stagePool,
+        VulkanSmallImagePool const& smallImagePool, uint8_t layerCount)
     : HwRenderTarget(width, height),
       mOffscreen(true),
       mProtected(false),
@@ -321,6 +338,9 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
     auto& rpkey = mInfo->rpkey;
     rpkey.samples = samples;
     rpkey.depthStencilFormat = depthStencil.getFormat();
+    // TODO: This specifies the multiview view count, but we could have a case where the viewcount
+    // and the layercount are not necessarily the same (imagine rendering to a layer of a 2D array
+    // but not in the multiview context.)
     rpkey.viewCount = layerCount;
 
     auto& fbkey = mInfo->fbkey;
@@ -359,7 +379,8 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
             VulkanAttachment msaaAttachment = {};
             if (texture->samples == 1) {
                 auto msaaTexture = initMsaaTexture(texture, device, physicalDevice, context,
-                        allocator, commands, resourceManager, texture->levels, samples, stagePool);
+                        allocator, commands, resourceManager, texture->levels, samples, stagePool,
+                        smallImagePool);
                 if (msaaTexture && msaaTexture->isTransientAttachment()) {
                     rpkey.usesLazilyAllocatedMemory |= (1 << index);
                 }
@@ -401,7 +422,8 @@ VulkanRenderTarget::VulkanRenderTarget(VkDevice device, VkPhysicalDevice physica
                 // Create sidecar MSAA texture for the depth attachment if it does not already
                 // exist.
                 auto msaaTexture = initMsaaTexture(depthStencilTexture, device, physicalDevice, context,
-                        allocator, commands, resourceManager, msLevel, samples, stagePool);
+                        allocator, commands, resourceManager, msLevel, samples, stagePool,
+                        smallImagePool);
                 mInfo->msaaDepthStencilIndex = (uint8_t) attachments.size();
                 VulkanAttachment msaaAttachment = {
                     .texture = msaaTexture,
@@ -452,7 +474,7 @@ void VulkanRenderTarget::emitBarriersBeginRenderPass(VulkanCommandBuffer& comman
         }
     };
 
-    for (size_t i = 0, count = mInfo->colors.count(); i < count; ++i) {
+    for (uint8_t i = 0, count = uint8_t(mInfo->colors.count()); i < count; ++i) {
         auto& attachment = attachments[i];
         auto tex = attachment.texture;
         if (samples == 1 || tex->samples == 1) {
@@ -483,12 +505,12 @@ void VulkanRenderTarget::emitBarriersEndRenderPass(VulkanCommandBuffer& commands
         bool const isDepth = attachment.isDepth();
         auto texture = attachment.texture;
         if (isDepth) {
-            texture->setLayout(range, VulkanFboCache::FINAL_DEPTH_STENCIL_ATTACHMENT_LAYOUT);
+            texture->setLayout(range, VulkanLayout::DEPTH_STENCIL_ATTACHMENT);
             if (!texture->transitionLayout(&commands, range, VulkanLayout::DEPTH_SAMPLER)) {
                 texture->attachmentToSamplerBarrier(&commands, range);
             }
         } else {
-            texture->setLayout(range, VulkanFboCache::FINAL_COLOR_ATTACHMENT_LAYOUT);
+            texture->setLayout(range, VulkanLayout::COLOR_ATTACHMENT);
             if (texture->isSampleable() &&
                     !texture->transitionLayout(&commands, range, VulkanLayout::FRAG_READ)) {
                 texture->attachmentToSamplerBarrier(&commands, range);
@@ -556,16 +578,26 @@ VulkanVertexBuffer::VulkanVertexBuffer(VulkanContext& context, VulkanStagePool& 
 
 void VulkanVertexBuffer::setBuffer(fvkmemory::resource_ptr<VulkanBufferObject> bufferObject,
         uint32_t index) {
+    assert_invariant(index < mResources.size());
     size_t const count = vbi->getAttributeCount();
     VkBuffer* const vkbuffers = getVkBuffers();
     int8_t const* const attribToBuffer = vbi->getAttributeToBuffer();
-    for (uint8_t attribIndex = 0; attribIndex < count; attribIndex++) {
+    for (size_t attribIndex = 0; attribIndex < count; attribIndex++) {
         if (attribToBuffer[attribIndex] == static_cast<int8_t>(index)) {
             vkbuffers[attribIndex] = bufferObject->getVkBuffer();
             mAttributes.set(attribIndex);
         }
     }
-    mResources.push_back(bufferObject);
+    mResources[index] = bufferObject;
+}
+
+void VulkanVertexBuffer::referencedBy(VulkanCommandBuffer& commands,
+        fvkutils::CommandBufferAgeCounter const& ageCounter) {
+    for (auto& bo: mResources) {
+        if (bo) {
+            bo->referencedBy(commands, ageCounter);
+        }
+    }
 }
 
 VulkanBufferObject::VulkanBufferObject(VulkanContext const& context, VmaAllocator allocator,

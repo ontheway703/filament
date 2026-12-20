@@ -176,7 +176,7 @@ public:
      * Takes a pointer to the contents of a GLB or a JSON-based glTF 2.0 file and returns an asset
      * with one instance, or null on failure.
      */
-    FilamentAsset* createAsset(const uint8_t* bytes, uint32_t nbytes);
+    FilamentAsset* createAsset(const uint8_t* bytes, uint32_t numBytes);
 
     /**
      * Consumes the contents of a glTF 2.0 file and produces a primary asset with one or more
@@ -204,6 +204,17 @@ public:
      */
     FilamentAsset* createInstancedAsset(const uint8_t* bytes, uint32_t numBytes,
             FilamentInstance** instances, size_t numInstances);
+
+    //! Filled only when a mesh requires a larger joint palette than this build supports.
+    struct SkinningLimit {
+        size_t requested = 0;
+        size_t limit = 0;
+    };
+
+    //! Same operation. On failure, leaves instances untouched and resets the optional diagnostic
+    //! to {0, 0} for errors other than an unsupported palette size.
+    FilamentAsset* createInstancedAsset(const uint8_t* bytes, uint32_t numBytes,
+            FilamentInstance** instances, size_t numInstances, SkinningLimit* diagnostic);
 
     /**
      * Adds a new instance to the asset.

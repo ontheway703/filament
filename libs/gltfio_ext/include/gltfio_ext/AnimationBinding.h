@@ -58,8 +58,10 @@
 #include <utils/Entity.h>
 
 #include <map>
-#include <vector>
+#include <memory>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 namespace filament::gltfio_ext {
 
@@ -209,6 +211,11 @@ public:
      */
     bool buildMapping();
 
+    //! Multiple eligible resident transforms have this source node's name.
+    bool isAmbiguousTarget(int nodeIndex) const noexcept {
+        return mAmbiguousTargets.count(nodeIndex) != 0;
+    }
+
     /**
      * Gets the NodeIndex → Entity mapping.
      *
@@ -317,6 +324,7 @@ private:
     //! 用途：调试和日志输出，帮助定位匹配失败的原因
     //! 示例：["LeftHandThumb", "RightHandThumb"] 表示这两个骨骼在网格中不存在
     std::vector<std::string> mUnmatchedBones;
+    std::unordered_set<int> mAmbiguousTargets;
 
     // === 匹配统计信息 ===
 

@@ -28,11 +28,13 @@
 #include <Metal/Metal.h>
 #include <QuartzCore/QuartzCore.h>
 
+#include <utils/compiler.h>
 #include <utils/FixedCircularBuffer.h>
 #include <utils/Mutex.h>
 
 #include <array>
 #include <atomic>
+#include <memory>
 #include <stack>
 
 #if defined(FILAMENT_METAL_PROFILING)
@@ -48,8 +50,9 @@ namespace backend {
 class MetalDriver;
 
 struct DriverLifetimeTracker {
+    explicit DriverLifetimeTracker(MetalDriver* driver) noexcept : driver(driver) {}
     utils::Mutex mutex;
-    MetalDriver* driver = nullptr;
+    MetalDriver* driver UTILS_GUARDED_BY(mutex) = nullptr;
 };
 
 class MetalBlitter;
@@ -58,7 +61,7 @@ class MetalBumpAllocator;
 class MetalRenderTarget;
 class MetalSwapChain;
 class MetalTexture;
-class MetalTimerQueryInterface;
+class MetalTimerQueryImpl;
 struct MetalUniformBuffer;
 struct MetalIndexBuffer;
 struct MetalVertexBuffer;
@@ -219,11 +222,11 @@ struct MetalContext {
     MTLSharedEventListener* eventListener = nil;
     std::shared_ptr<DriverLifetimeTracker> driverLifetimeTracker;
     // signalId is incremented in the MetalFence constructor, which is called on
-    // both the driver (MetalTimerQueryFence::beginTimeElapsedQuery) and main
+    // both the driver (MetalFence::encode) and main
     // threads (in createFenceS), so an atomic is necessary.
     std::atomic<uint64_t> signalId = 1;
 
-    MetalTimerQueryInterface* timerQueryImpl;
+    MetalTimerQueryImpl* timerQueryImpl;
 
     std::stack<const char*> groupMarkers;
 

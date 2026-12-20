@@ -30,6 +30,7 @@
 #include <filament/BufferObject.h>
 #include <filament/Engine.h>
 #include <filament/IndexBuffer.h>
+#include <filament/MaterialEnums.h>
 #include <filament/MorphTargetBuffer.h>
 #include <filament/Texture.h>
 #include <filament/VertexBuffer.h>
@@ -49,10 +50,12 @@
 #include <meshoptimizer.h>
 #include <tsl/robin_map.h>
 
+#include <algorithm>
 #include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <tuple>
 
 using namespace filament;
@@ -133,7 +136,7 @@ void uploadCallback(void* buffer, size_t size, void* user) {
 
 // Parses a data URI and returns a blob that gets malloc'd in cgltf, which the caller must free.
 // (implementation snarfed from meshoptimizer)
-uint8_t const* parseDataUri(const char* uri, std::string* mimeType, size_t* psize) {
+uint8_t* parseDataUri(const char* uri, std::string* mimeType, size_t* psize) {
     if (strncmp(uri, "data:", 5) != 0) {
         return nullptr;
     }
@@ -154,7 +157,7 @@ uint8_t const* parseDataUri(const char* uri, std::string* mimeType, size_t* psiz
         }
         *mimeType = std::string(uri + 5, comma - 7);
         *psize = size;
-        return (const uint8_t*) data;
+        return (uint8_t*) data;
     }
     return nullptr;
 }
@@ -238,7 +241,14 @@ inline void createSkins(cgltf_data const* gltf, bool normalize,
             name = CString(srcSkin.name);
         }
         const cgltf_accessor* srcMatrices = srcSkin.inverse_bind_matrices;
-        FixedCapacityVector<mat4f> inverseBindMatrices(srcSkin.joints_count);
+
+        // This list is indexed with the glTF skin index, just like FFilamentInstance::mSkins, so
+        // every skin gets an entry. A skin whose matrices are absent, or rejected below, keeps
+        // identity matrices, which is what glTF prescribes when inverseBindMatrices is undefined.
+        FFilamentAsset::Skin& skin = skins.emplace_back(FFilamentAsset::Skin{
+                .name = std::move(name),
+                .inverseBindMatrices = FixedCapacityVector<mat4f>(srcSkin.joints_count),
+        });
         if (srcMatrices) {
             if (srcMatrices->type != cgltf_type_mat4 ||
                     srcMatrices->component_type != cgltf_component_type_r_32f) {
@@ -282,17 +292,13 @@ inline void createSkins(cgltf_data const* gltf, bool normalize,
                 srcBuffer = (uint8_t*) srcMatrices->buffer_view->buffer->data + totalOffset;
             }
 
-            memcpy((uint8_t*) inverseBindMatrices.data(), (const void*) srcBuffer, requiredBytes);
+            memcpy((uint8_t*) skin.inverseBindMatrices.data(), (const void*) srcBuffer,
+                    requiredBytes);
         }
-        FFilamentAsset::Skin skin{
-                .name = std::move(name),
-                .inverseBindMatrices = std::move(inverseBindMatrices),
-        };
-        skins.emplace_back(std::move(skin));
     }
 }
 
-static bool indexAccessorFitsBuffer(cgltf_accessor const* accessor, uint32_t bindingSize) {
+static bool indexAccessorFitsBuffer(cgltf_accessor const* accessor, size_t bindingSize) {
     if (!accessor->buffer_view) {
         return false;
     }
@@ -360,10 +366,11 @@ inline bool uploadBuffers(FFilamentAsset* asset, Engine& engine,
                     elementSize = 8; // SHORT4
                 }
 
-                const size_t size = count * elementSize;
-                if (size == 0) {
+                if (elementSize == 0 || count == 0 ||
+                        count > std::numeric_limits<uint32_t>::max() / elementSize) {
                     continue;
                 }
+                const uint32_t size = static_cast<uint32_t>(count * elementSize);
                 if (slot.vertexBuffer) {
                     void* zeros = malloc(size);
                     if (!zeros) {
@@ -379,29 +386,25 @@ inline bool uploadBuffers(FFilamentAsset* asset, Engine& engine,
                 }
 
                 if (slot.indexBuffer) {
-                    if (accessor->component_type == cgltf_component_type_r_8u) {
-                        // glTF 8-bit indices are 1 byte, but Filament IndexBuffer requires at least
-                        // 16-bit indices. We allocate 2 bytes per index to match the expansion
-                        // performed in the conversion path below.
-                        const size_t size16 = count * sizeof(uint16_t);
-                        void* zeros = malloc(size16);
-                        if (!zeros) {
-                            LOG(ERROR) << "Out of memory allocating zeroed index buffer.";
-                            continue;
-                        }
-                        memset(zeros, 0, size16);
-                        IndexBuffer::BufferDescriptor bd(zeros, size16, FREE_CALLBACK);
-                        slot.indexBuffer->setBuffer(engine, std::move(bd));
-                    } else {
-                        void* zeros = malloc(size);
-                        if (!zeros) {
-                            LOG(ERROR) << "Out of memory allocating zeroed index buffer.";
-                            continue;
-                        }
-                        memset(zeros, 0, size);
-                        IndexBuffer::BufferDescriptor bd(zeros, size, FREE_CALLBACK);
-                        slot.indexBuffer->setBuffer(engine, std::move(bd));
+                    // Size the zeroed blob from the destination. The IndexBuffer holds
+                    // (indexCount * elementSize) bytes, where glTF 8-bit indices are promoted to
+                    // 16-bit because Filament has no 8-bit index type. The accessor's declared
+                    // type has no say in this, which is what keeps the blob within capacity.
+                    size_t const indexCount = slot.indexBuffer->getIndexCount();
+                    size_t const componentSize = cgltf_component_size(accessor->component_type);
+                    size_t const indexSize =
+                            componentSize == 1 ? sizeof(uint16_t) : componentSize;
+                    if (indexCount == 0 || indexSize == 0) {
+                        continue;
                     }
+                    void* zeros = calloc(indexCount, indexSize);
+                    if (!zeros) {
+                        LOG(ERROR) << "Out of memory allocating zeroed index buffer.";
+                        continue;
+                    }
+                    IndexBuffer::BufferDescriptor bd(zeros, indexCount * indexSize,
+                            FREE_CALLBACK);
+                    slot.indexBuffer->setBuffer(engine, std::move(bd));
                     continue;
                 }
             }
@@ -409,35 +412,36 @@ inline bool uploadBuffers(FFilamentAsset* asset, Engine& engine,
 
         // For morph targets without buffer_view, use cgltf_accessor_unpack_floats to unpack data directly
         if (!accessor->buffer_view && isMorphTarget) {
+            if (accessor->type != cgltf_type_vec3 && accessor->type != cgltf_type_vec4) {
+                LOG(WARNING) << "Unsupported morph target position type, skipping.";
+                continue;
+            }
+            const size_t uploadCount = std::min<size_t>(accessor->count, slot.morphTargetCount);
             const size_t components = cgltf_num_components(accessor->type);
-            if (components > 0 && accessor->count > std::numeric_limits<size_t>::max() / components) {
+            if (components == 0 || uploadCount == 0 ||
+                    uploadCount > std::numeric_limits<size_t>::max() / components) {
                 continue;
             }
-            const size_t floatsCount = accessor->count * components;
-            if (floatsCount == 0) {
-                continue;
-            }
+            const size_t floatsCount = uploadCount * components;
 
             if (floatsCount > std::numeric_limits<size_t>::max() / sizeof(float)) {
                 continue;
             }
             const size_t floatsByteCount = sizeof(float) * floatsCount;
 
-            float* floatsData = (float*)malloc(floatsByteCount);
+            float* floatsData = (float*) malloc(floatsByteCount);
             if (!floatsData) {
                 LOG(WARNING) << "Failed to allocate memory for morph target unpacking, skipping.";
                 continue;
             }
-            cgltf_accessor_unpack_floats(accessor, floatsData, floatsCount);
-
-            if (accessor->type == cgltf_type_vec3) {
-                slot.morphTargetBuffer->setPositionsAt(engine, slot.bufferIndex,
-                    (const float3*)floatsData, slot.morphTargetCount, slot.morphTargetOffset);
-            }
-            else {
-                assert_invariant(accessor->type == cgltf_type_vec4);
-                slot.morphTargetBuffer->setPositionsAt(engine, slot.bufferIndex,
-                    (const float4*)floatsData, slot.morphTargetCount, slot.morphTargetOffset);
+            if (cgltf_accessor_unpack_floats(accessor, floatsData, floatsCount) == floatsCount) {
+                if (accessor->type == cgltf_type_vec3) {
+                    slot.morphTargetBuffer->setPositionsAt(engine, slot.bufferIndex,
+                            (const float3*) floatsData, uploadCount, slot.morphTargetOffset);
+                } else if (accessor->type == cgltf_type_vec4) {
+                    slot.morphTargetBuffer->setPositionsAt(engine, slot.bufferIndex,
+                            (const float4*) floatsData, uploadCount, slot.morphTargetOffset);
+                }
             }
 
             free(floatsData);
@@ -541,29 +545,44 @@ inline bool uploadBuffers(FFilamentAsset* asset, Engine& engine,
                 continue;
             }
 
-            if (!indexAccessorFitsBuffer(accessor, size)) {
+            // Redundant with AssetLoader and with cgltf_validate(): Draco and meshopt decoding
+            // replace the bufferView but never accessor->stride, which cgltf computes at parse
+            // time. Kept as the last check before the bytes reach the driver.
+            if (!utility::isUploadableIndexAccessor(accessor)) {
+                LOG(ERROR) << "Malformed index accessor: indices must be scalar, tightly packed "
+                              "and non-sparse.";
+                return false;
+            }
+
+            // Size the copy from the destination. The IndexBuffer was allocated as
+            // (indexCount * componentSize), with 8-bit indices widened to 16-bit, so that is
+            // exactly how many bytes may be written and, given the check above, exactly how many
+            // source bytes the accessor describes.
+            size_t const indexCount = slot.indexBuffer->getIndexCount();
+            size_t const componentSize = cgltf_component_size(accessor->component_type);
+            size_t const srcByteCount = indexCount * componentSize;
+
+            if (!indexAccessorFitsBuffer(accessor, srcByteCount)) {
                 LOG(ERROR) << "Index accessor size exceeds buffer capacity.";
                 return false;
             }
 
             if (accessor->component_type == cgltf_component_type_r_8u) {
-                if (size_t(size) > std::numeric_limits<size_t>::max() / 2) {
-                    LOG(WARNING) << "Index buffer size would overflow on conversion, skipping.";
-                    continue;
-                }
-                const size_t size16 = size_t(size) * 2;
-                uint16_t* data16 = (uint16_t*) malloc(size16);
+                // glTF 8-bit indices are 1 byte, but Filament has no 8-bit index type, so the
+                // IndexBuffer holds two bytes per index.
+                size_t const dstByteCount = srcByteCount * 2;
+                uint16_t* data16 = (uint16_t*) malloc(dstByteCount);
                 if (!data16) {
                     LOG(WARNING) << "Failed to allocate memory for index buffer conversion, skipping.";
                     continue;
                 }
-                utility::convertBytesToShorts(data16, data, size);
-                IndexBuffer::BufferDescriptor bd(data16, size16, FREE_CALLBACK);
+                utility::convertBytesToShorts(data16, data, srcByteCount);
+                IndexBuffer::BufferDescriptor bd(data16, dstByteCount, FREE_CALLBACK);
 
                 slot.indexBuffer->setBuffer(engine, std::move(bd));
                 continue;
             }
-            IndexBuffer::BufferDescriptor bd(data, size, uploadCallback,
+            IndexBuffer::BufferDescriptor bd(data, srcByteCount, uploadCallback,
                     uploadUserdata(asset, uriDataCache));
             slot.indexBuffer->setBuffer(engine, std::move(bd));
             continue;
@@ -573,44 +592,63 @@ inline bool uploadBuffers(FFilamentAsset* asset, Engine& engine,
         // must be a morph target.
         assert(slot.morphTargetBuffer);
 
-        if (utility::requiresPacking(accessor)) {
-            cgltf_size capacity = 0;
-            cgltf_size totalOffset = 0;
-            if (accessor->buffer_view->has_meshopt_compression) {
-                capacity = accessor->buffer_view->size;
-                totalOffset = accessor->offset;
-            } else if (accessor->buffer_view->buffer) {
-                capacity = accessor->buffer_view->buffer->size;
-                totalOffset = accessor->buffer_view->offset + accessor->offset;
-            }
+        if (!bufferData) {
+            continue;
+        }
 
-            if (capacity == 0 || totalOffset >= capacity) {
+        if (accessor->type != cgltf_type_vec3 && accessor->type != cgltf_type_vec4) {
+            LOG(WARNING) << "Unsupported morph target position type, skipping.";
+            continue;
+        }
+
+        cgltf_size capacity = 0;
+        cgltf_size totalOffset = 0;
+        if (accessor->buffer_view->has_meshopt_compression) {
+            capacity = accessor->buffer_view->size;
+            totalOffset = accessor->offset;
+        } else if (accessor->buffer_view->buffer) {
+            capacity = accessor->buffer_view->buffer->size;
+            if (accessor->offset > capacity ||
+                    accessor->buffer_view->offset > capacity - accessor->offset) {
                 continue;
             }
+            totalOffset = accessor->buffer_view->offset + accessor->offset;
+        }
 
-            const cgltf_size availableBytes = capacity - totalOffset;
-            const cgltf_size stride = accessor->stride;
-            const cgltf_size elementSize = cgltf_calc_size(accessor->type, accessor->component_type);
+        if (capacity == 0 || totalOffset >= capacity) {
+            continue;
+        }
 
-            cgltf_size maxCount = 0;
-            if (stride > 0 && availableBytes >= elementSize) {
-                maxCount = 1 + (availableBytes - elementSize) / stride;
-            }
+        const cgltf_size availableBytes = capacity - totalOffset;
+        const cgltf_size stride = accessor->stride;
+        const cgltf_size elementSize = cgltf_calc_size(accessor->type, accessor->component_type);
 
-            cgltf_size safeCount = accessor->count;
-            if (safeCount > maxCount) {
-                LOG(WARNING) << "Accessor count exceeds buffer capacity, clamping.";
-                safeCount = maxCount;
-            }
+        cgltf_size maxCount = 0;
+        if (stride > 0 && elementSize > 0 && availableBytes >= elementSize) {
+            maxCount = 1 + (availableBytes - elementSize) / stride;
+        }
 
+        cgltf_size safeCount = accessor->count;
+        if (safeCount > maxCount) {
+            LOG(WARNING) << "Accessor count exceeds buffer capacity, clamping.";
+            safeCount = maxCount;
+        }
+
+        const size_t uploadCount = std::min<size_t>(safeCount, slot.morphTargetCount);
+        if (uploadCount == 0) {
+            continue;
+        }
+
+        // MorphTargetBuffer stores float positions, so non-float accessors (such as tight SHORT3
+        // or BYTE4/UBYTE4/SHORT4/USHORT4) must also be unpacked to floats even when
+        // utility::requiresPacking() is false for VertexBuffer uploads.
+        if (accessor->component_type != cgltf_component_type_r_32f ||
+                utility::requiresPacking(accessor)) {
             const size_t components = cgltf_num_components(accessor->type);
-            if (components > 0 && safeCount > std::numeric_limits<size_t>::max() / components) {
+            if (components == 0 || uploadCount > std::numeric_limits<size_t>::max() / components) {
                 continue;
             }
-            const size_t floatsCount = safeCount * components;
-            if (floatsCount == 0) {
-                continue;
-            }
+            const size_t floatsCount = uploadCount * components;
 
             if (floatsCount > std::numeric_limits<size_t>::max() / sizeof(float)) {
                 continue;
@@ -622,16 +660,23 @@ inline bool uploadBuffers(FFilamentAsset* asset, Engine& engine,
                 LOG(WARNING) << "Failed to allocate memory for morph target packing, skipping.";
                 continue;
             }
-            cgltf_accessor_unpack_floats(accessor, floatsData, floatsCount);
-            if (accessor->type == cgltf_type_vec3) {
-                slot.morphTargetBuffer->setPositionsAt(engine, slot.bufferIndex,
-                        (const float3*) floatsData,
-                        slot.morphTargetCount,
-                        slot.morphTargetOffset);
-            } else {
-                slot.morphTargetBuffer->setPositionsAt(engine, slot.bufferIndex,
-                        (const float4*) data, slot.morphTargetBuffer->getVertexCount(),
-                        slot.morphTargetOffset);
+            if (cgltf_accessor_unpack_floats(accessor, floatsData, floatsCount) == floatsCount) {
+                // Always upload the unpacked floats: unlike the raw bytes of the bufferView, they
+                // are tightly packed and take the accessor's byteStride and sparse data into
+                // account.
+                if (accessor->type == cgltf_type_vec3) {
+                    slot.morphTargetBuffer->setPositionsAt(engine, slot.bufferIndex,
+                            (const float3*) floatsData,
+                            uploadCount,
+                            slot.morphTargetOffset);
+                } else if (accessor->type == cgltf_type_vec4) {
+                    slot.morphTargetBuffer->setPositionsAt(engine, slot.bufferIndex,
+                            (const float4*) floatsData,
+                            uploadCount,
+                            slot.morphTargetOffset);
+                } else {
+                    LOG(WARNING) << "Unsupported morph target position type, skipping.";
+                }
             }
             free(floatsData);
             continue;
@@ -639,12 +684,11 @@ inline bool uploadBuffers(FFilamentAsset* asset, Engine& engine,
 
         if (accessor->type == cgltf_type_vec3) {
             slot.morphTargetBuffer->setPositionsAt(engine, slot.bufferIndex, (const float3*) data,
-                    slot.morphTargetCount,
+                    uploadCount,
                     slot.morphTargetOffset);
-        } else {
-            assert_invariant(accessor->type == cgltf_type_vec4);
+        } else if (accessor->type == cgltf_type_vec4) {
             slot.morphTargetBuffer->setPositionsAt(engine, slot.bufferIndex, (const float4*) data,
-                    slot.morphTargetCount,
+                    uploadCount,
                     slot.morphTargetOffset);
         }
     }
@@ -769,6 +813,7 @@ bool ResourceLoader::loadResources(FFilamentAsset* asset, bool async) {
 
         // Decompress Draco meshes early on, which allows us to exploit subsequent processing such
         // as tangent generation.
+        bool needsValidation = false;
         DracoCache* dracoCache = &asset->mSourceAsset->dracoCache;
         auto& primitives = std::get<FFilamentAsset::ResourceInfo>(asset->mResourceInfo).mPrimitives;
         // Go through every primitive and check if it has a Draco mesh.
@@ -776,9 +821,17 @@ bool ResourceLoader::loadResources(FFilamentAsset* asset, bool async) {
             if (!prim->has_draco_mesh_compression) {
                 continue;
             }
-            utility::decodeDracoMeshes(gltf, prim, dracoCache);
+            needsValidation |= utility::decodeDracoMeshes(gltf, prim, dracoCache);
         }
-        if (!utility::decodeMeshoptCompression((cgltf_data*) gltf)) {
+        bool meshoptDecoded = false;
+        if (!utility::decodeMeshoptCompression((cgltf_data*) gltf, &meshoptDecoded,
+                &pImpl->mEngine->getJobSystem())) {
+            return false;
+        }
+        needsValidation |= meshoptDecoded;
+
+        if (needsValidation && cgltf_validate((cgltf_data*) gltf) != cgltf_result_success) {
+            LOG(ERROR) << "Failed cgltf validation after decoding Draco/Meshopt meshes.";
             return false;
         }
 
@@ -809,6 +862,9 @@ bool ResourceLoader::loadResources(FFilamentAsset* asset, bool async) {
     // Non-textured renderables are now considered ready, and we can guarantee that no new
     // materials or textures will be added. Notify the dependency graph.
     asset->mDependencyGraph.commitEdges();
+
+    // Only now is it safe for the Animator and recomputeBoundingBoxes() to read the source buffers.
+    asset->mResourcesValid = true;
 
     for (FFilamentInstance* instance : asset->mInstances) {
         instance->createAnimator();
@@ -876,12 +932,21 @@ std::pair<Texture*, CacheResult> ResourceLoader::Impl::getOrCreateTexture(FFilam
     const cgltf_buffer_view* bv = image->buffer_view;
     const char* uri = image->uri;
 
+    if (!bv && !uri) {
+        LOG(ERROR) << "Missing image source data";
+        return {};
+    }
+
     std::string mime = image->mime_type ? image->mime_type : "";
     size_t dataUriSize;
-    const uint8_t* dataUriContent = uri ? parseDataUri(uri, &mime, &dataUriSize) : nullptr;
+    std::unique_ptr<uint8_t, void(*)(void*)> dataUriContent(
+            !bv && uri ? parseDataUri(uri, &mime, &dataUriSize) : nullptr, &std::free);
 
     if (mime.empty()) {
-        assert_invariant(uri && "Non-URI images must supply a mime type.");
+        if (!uri) {
+            LOG(ERROR) << "Non-URI images must supply a mime type.";
+            return {};
+        }
         const std::string extension = Path(uri).getExtension();
         mime = extension == "jpg" ? "image/jpeg" : "image/" + extension;
     }
@@ -898,7 +963,10 @@ std::pair<Texture*, CacheResult> ResourceLoader::Impl::getOrCreateTexture(FFilam
 
     // Check if the texture slot uses BufferView data.
     if (void** bufferViewData = bv ? &bv->buffer->data : nullptr; bufferViewData) {
-        assert_invariant(!dataUriContent);
+        if (!*bufferViewData) {
+            LOG(ERROR) << "Missing buffer data for texture";
+            return {};
+        }
         const size_t offset = bv ? bv->offset : 0;
         const uint8_t* sourceData = offset + (const uint8_t*) *bufferViewData;
         if (auto iter = mBufferTextureCache[cacheIdx].find(sourceData);
@@ -918,15 +986,13 @@ std::pair<Texture*, CacheResult> ResourceLoader::Impl::getOrCreateTexture(FFilam
     else if (dataUriContent) {
         if (auto iter = mBufferTextureCache[cacheIdx].find(uri);
                 iter != mBufferTextureCache[cacheIdx].end()) {
-            free((void*)dataUriContent);
             return {iter->second, CacheResult::FOUND};
         }
-        if (Texture* texture = provider->pushTexture(dataUriContent, dataUriSize, mime.c_str(), flags); texture) {
-            free((void*)dataUriContent);
+        if (Texture* texture = provider->pushTexture(
+                dataUriContent.get(), dataUriSize, mime.c_str(), flags); texture) {
             mBufferTextureCache[cacheIdx][uri] = texture;
             return {texture, CacheResult::MISS};
         }
-        free((void*)dataUriContent);
     }
 
     // Check the user-supplied resource cache for this URI.
@@ -956,12 +1022,20 @@ std::pair<Texture*, CacheResult> ResourceLoader::Impl::getOrCreateTexture(FFilam
             return {};
         }
         using namespace std;
-        ifstream filest(fullpath, std::ifstream::in | std::ifstream::binary);
-        vector<uint8_t> buffer;
-        filest.seekg(0, ios::end);
-        buffer.reserve((size_t) filest.tellg());
+        ifstream filest(fullpath, std::ifstream::in | std::ifstream::binary | std::ifstream::ate);
+        const std::streampos endPos = filest.tellg();
+        if (endPos < 0) {
+            LOG(ERROR) << "Unable to read " << fullpath;
+            return {};
+        }
+        const size_t fileSize = static_cast<size_t>(endPos);
+        vector<uint8_t> buffer(fileSize);
         filest.seekg(0, ios::beg);
-        buffer.assign((istreambuf_iterator<char>(filest)), istreambuf_iterator<char>());
+        if (fileSize > 0 && !filest.read(reinterpret_cast<char*>(buffer.data()),
+                static_cast<std::streamsize>(fileSize))) {
+            LOG(ERROR) << "Unable to read " << fullpath;
+            return {};
+        }
         if (Texture* texture = provider->pushTexture(buffer.data(), buffer.size(), mime.c_str(), flags); texture) {
             mFilepathTextureCache[cacheIdx][uri] = texture;
             return {texture, CacheResult::MISS};
@@ -973,7 +1047,7 @@ std::pair<Texture*, CacheResult> ResourceLoader::Impl::getOrCreateTexture(FFilam
         return {nullptr, CacheResult::NOT_READY};
     }
 
-    const char* name = srcTexture.name ? srcTexture.name : uri;
+    const char* name = srcTexture.name ? srcTexture.name : (uri ? uri : "");
     LOG(ERROR) << "Unable to create texture " << name << ": " << provider->getPushMessage();
     return {};
 }
@@ -1060,44 +1134,47 @@ void ResourceLoader::Impl::computeTangents(FFilamentAsset* asset) {
     for (size_t i = 0, n = asset->mSourceAsset->hierarchy->meshes_count; i < n; ++i) {
         const cgltf_mesh& mesh = asset->mSourceAsset->hierarchy->meshes[i];
         const FixedCapacityVector<Primitive>& prims = asset->mMeshCache[i];
-        if (0 == mesh.weights_count) {
-            continue;
-        }
-        for (cgltf_size pindex = 0, pcount = mesh.primitives_count; pindex < pcount; ++pindex) {
+        // Default weights are optional and can be overridden by a node. Iterate only
+        // primitives actually loaded for this scene, including shared mesh instances.
+        for (size_t pindex = 0; pindex < prims.size(); ++pindex) {
             const cgltf_primitive& prim = mesh.primitives[pindex];
             MorphTargetBuffer* const tb = prims[pindex].morphTargetBuffer;
-            uint32_t const morphTargetOffset = prims[pindex].morphTargetOffset;
-            for (cgltf_size tindex = 0, tcount = prim.targets_count; tindex < tcount; ++tindex) {
-                const cgltf_morph_target& target = prim.targets[tindex];
-                bool hasNormals = false;
-                for (cgltf_size aindex = 0; aindex < target.attributes_count; aindex++) {
-                    const cgltf_attribute& attribute = target.attributes[aindex];
-                    const cgltf_attribute_type atype = attribute.type;
-                    if (atype != cgltf_attribute_type_tangent) {
-                        continue;
-                    }
-                    hasNormals = true;
-                    jobParams.emplace_back(Params { { &prim, (int) tindex },
-                                                    { nullptr, tb, morphTargetOffset, (uint8_t) pindex } });
-                    break;
-                }
-                // Generate flat normals if necessary.
-                if (!hasNormals && prim.material && !prim.material->unlit) {
-                    jobParams.emplace_back(Params { { &prim, (int) tindex },
-                                                    { nullptr, tb, morphTargetOffset, (uint8_t) pindex } });
-                }
+            if (!tb || prim.type != cgltf_primitive_type_triangles) {
+                continue;
+            }
+            // A missing glTF material uses the default lit material.
+            if (prim.material && prim.material->unlit) {
+                continue;
+            }
+            const uint32_t offset = prims[pindex].morphTargetOffset;
+            const cgltf_size count = std::min(prim.targets_count, (cgltf_size) MAX_MORPH_TARGETS);
+            for (cgltf_size index = 0; index < count; ++index) {
+                jobParams.emplace_back(Params { { &prim, (int) index },
+                        { nullptr, tb, offset, (uint8_t) pindex } });
             }
         }
     }
 
-    // Kick off jobs for computing tangent frames.
+    // Kick off jobs for computing tangent frames in batches to avoid exhausting the job pool.
     JobSystem* js = &mEngine->getJobSystem();
-    JobSystem::Job* parent = js->createJob();
-    for (Params& params : jobParams) {
-        Params* pptr = &params;
-        js->run(jobs::createJob(*js, parent, [pptr] { TangentsJob::run(pptr); }));
+    constexpr size_t MAX_BATCH_SIZE = JobSystem::MAX_JOB_COUNT / 2;
+    for (size_t offset = 0; offset < jobParams.size(); offset += MAX_BATCH_SIZE) {
+        const size_t batchSize = std::min(jobParams.size() - offset, MAX_BATCH_SIZE);
+        JobSystem::Job* parent = js->createJob();
+        for (size_t j = 0; j < batchSize; ++j) {
+            Params* pptr = &jobParams[offset + j];
+            JobSystem::Job* job = parent ?
+                    jobs::createJob(*js, parent, [pptr] { TangentsJob::run(pptr); }) : nullptr;
+            if (UTILS_LIKELY(job)) {
+                js->run(job);
+            } else {
+                TangentsJob::run(pptr);
+            }
+        }
+        if (parent) {
+            js->runAndWait(parent);
+        }
     }
-    js->runAndWait(parent);
 
     // Finally, upload quaternions to the GPU from the main thread.
     for (Params& params : jobParams) {

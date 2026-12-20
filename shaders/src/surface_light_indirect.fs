@@ -144,6 +144,12 @@ vec3 specularDFG(const PixelParams pixel) {
 #endif
 }
 
+#if defined(MATERIAL_HAS_SECOND_SPECULAR_LOBE)
+vec3 secondSpecularDFG(const PixelParams pixel) {
+    return mix(pixel.secondDfg.xxx, pixel.secondDfg.yyy, pixel.f0);
+}
+#endif
+
 vec3 getReflectedVector(const PixelParams pixel, const vec3 n) {
 #if defined(MATERIAL_HAS_ANISOTROPY)
     vec3 r = getReflectedVector(pixel, shading_view, n);
@@ -152,6 +158,17 @@ vec3 getReflectedVector(const PixelParams pixel, const vec3 n) {
 #endif
     return getSpecularDominantDirection(n, r, pixel.roughness);
 }
+
+#if defined(MATERIAL_HAS_RETROREFLECTION)
+vec3 getRetroReflectedVector(const PixelParams pixel, const vec3 n) {
+#if defined(MATERIAL_HAS_ANISOTROPY)
+    vec3 r = getReflectedVector(pixel, shading_reflected, n);
+#else
+    vec3 r = shading_view;
+#endif
+    return getSpecularDominantDirection(n, r, pixel.roughness);
+}
+#endif
 
 //------------------------------------------------------------------------------
 // Prefiltered importance sampling
@@ -440,6 +457,16 @@ void evaluateSubsurfaceIBL(const PixelParams pixel, const vec3 diffuseIrradiance
 #endif
 }
 
+void evaluateDiffuseTransmissionIBL(const PixelParams pixel, const vec3 diffuseNormal,
+        inout vec3 Fd) {
+#if defined(MATERIAL_HAS_DIFFUSE_TRANSMISSION)
+    if (pixel.diffuseTransmission > 0.0) {
+        vec3 Ft = pixel.diffuseTransmissionColor * diffuseIrradiance(-diffuseNormal);
+        Fd = mix(Fd, Ft, pixel.diffuseTransmission);
+    }
+#endif
+}
+
 #if defined(MATERIAL_HAS_REFRACTION)
 
 struct Refraction {
@@ -669,14 +696,16 @@ vec3 evaluateRefraction(const PixelParams pixel, const vec3 n0, vec3 E) {
 
     // Roughness remapping so that an IOR of 1.0 means no microfacet refraction and an IOR
     // of 1.5 has full microfacet refraction
-    float perceptualRoughness = mix(pixel.perceptualRoughnessUnclamped, 0.0, saturate(pixel.etaIR * 3.0 - 2.0));
+    float perceptualRoughness =
+            mix(pixel.perceptualRoughnessUnclamped, 0.0, saturate(pixel.etaIR * 3.0 - 2.0));
 
 #if REFRACTION_MODE == REFRACTION_MODE_CUBEMAP
     float lod = perceptualRoughnessToLod(perceptualRoughness);
 #else
     // distance to camera plane
     const float invLog2sqrt5 = 0.8614;
-    float lod = max(0.0, (2.0 * log2(perceptualRoughness) + frameUniforms.refractionLodOffset) * invLog2sqrt5);
+    float lod = max(0.0,
+            (2.0 * log2(perceptualRoughness) + frameUniforms.refractionLodOffset) * invLog2sqrt5);
 #endif
 
 #if defined(MATERIAL_HAS_DISPERSION) && (REFRACTION_TYPE == REFRACTION_TYPE_SOLID)
@@ -684,7 +713,6 @@ vec3 evaluateRefraction(const PixelParams pixel, const vec3 n0, vec3 E) {
 #else
     Ft = evaluateRefraction(pixel, n0, lod, pixel.etaIR, pixel.etaRI);
 #endif
-
 
 #if REFRACTION_TYPE == REFRACTION_TYPE_THIN
     // For thin surfaces, the light will bounce off at the second interface in the direction of
@@ -706,7 +734,6 @@ vec3 evaluateRefraction(const PixelParams pixel, const vec3 n0, vec3 E) {
     return Ft;
 }
 #endif
-
 
 void evaluateIBL(const MaterialInputs material, const PixelParams pixel, inout vec3 color) {
     // specular layer
@@ -747,23 +774,49 @@ void evaluateIBL(const MaterialInputs material, const PixelParams pixel, inout v
 
 #if IBL_INTEGRATION == IBL_INTEGRATION_PREFILTERED_CUBEMAP
     vec3 E = specularDFG(pixel);
+#if defined(MATERIAL_HAS_RETROREFLECTION)
+    if (ssrFr.a < 1.0 && pixel.retroreflection < 1.0) { // prevent reading the IBL if possible
+#else
     if (ssrFr.a < 1.0) { // prevent reading the IBL if possible
+#endif
         vec3 r = getReflectedVector(pixel, shading_normal);
         Fr = E * prefilteredRadiance(r, perceptualRoughnessToLod(pixel.perceptualRoughness));
+        Fr *= pixel.energyCompensation;
+
+#if defined(MATERIAL_HAS_SECOND_SPECULAR_LOBE)
+        // The second specular lobe is always isotropic
+        r = shading_reflected;
+        vec3 secondFr = secondSpecularDFG(pixel) *
+                prefilteredRadiance(r, perceptualRoughnessToLod(pixel.secondPerceptualRoughness));
+        secondFr *= pixel.secondEnergyCompensation;
+
+        Fr = mix(Fr, secondFr, pixel.secondRoughnessWeight);
+#endif
     }
+
+#if defined(MATERIAL_HAS_RETROREFLECTION)
+    if (pixel.retroreflection > 0.0) {
+        vec3 r_retro = getRetroReflectedVector(pixel, shading_normal);
+        vec3 Fr_retro = E * prefilteredRadiance(r_retro,
+                perceptualRoughnessToLod(pixel.perceptualRoughness));
+        Fr_retro *= pixel.energyCompensation;
+        Fr = mix(Fr * (1.0 - ssrFr.a), Fr_retro, pixel.retroreflection);
+    }
+#endif
 #elif IBL_INTEGRATION == IBL_INTEGRATION_IMPORTANCE_SAMPLING
     vec3 E = vec3(0.0); // TODO: fix for importance sampling
     if (ssrFr.a < 1.0) { // prevent evaluating the IBL if possible
         Fr = isEvaluateSpecularIBL(pixel, shading_normal, shading_view, shading_NoV);
+        // TODO: Second roughness
     }
 #endif
 
-    // Ambient occlusion
+    // ambient occlusion
     float ssao = evaluateSSAO(interpolationCache);
     float diffuseAO = min(material.ambientOcclusion, ssao);
     float specularAO = specularAO(shading_NoV, diffuseAO, pixel.roughness, interpolationCache);
 
-    vec3 specularSingleBounceAO = singleBounceAO(specularAO) * pixel.energyCompensation;
+    float specularSingleBounceAO = singleBounceAO(specularAO);
     Fr *= specularSingleBounceAO;
 #if defined(MATERIAL_HAS_REFLECTIONS)
     ssrFr.rgb *= specularSingleBounceAO;
@@ -784,7 +837,13 @@ void evaluateIBL(const MaterialInputs material, const PixelParams pixel, inout v
 #elif IBL_INTEGRATION == IBL_INTEGRATION_IMPORTANCE_SAMPLING
     vec3 diffuseIrradiance = isEvaluateDiffuseIBL(pixel, diffuseNormal, shading_view);
 #endif
-    vec3 Fd = pixel.diffuseColor * diffuseIrradiance * (1.0 - E) * diffuseBRDF;
+    vec3 Fd = pixel.diffuseColor * diffuseIrradiance;
+
+    // diffuse transmission layer
+    evaluateDiffuseTransmissionIBL(pixel, diffuseNormal, Fd);
+
+    // To apply to both diffuse and transmitted diffuse
+    Fd *= (1.0 - E) * diffuseBRDF;
 
     // subsurface layer
     evaluateSubsurfaceIBL(pixel, diffuseIrradiance, Fd, Fr);
@@ -809,7 +868,15 @@ void evaluateIBL(const MaterialInputs material, const PixelParams pixel, inout v
 #endif
 
 #if defined(MATERIAL_HAS_REFLECTIONS)
+#if defined(MATERIAL_HAS_RETROREFLECTION)
+    if (pixel.retroreflection > 0.0) {
+        Fr += (E * ssrFr.rgb) * (1.0 - pixel.retroreflection);
+    } else {
+        Fr = Fr * (1.0 - ssrFr.a) + (E * ssrFr.rgb);
+    }
+#else
     Fr = Fr * (1.0 - ssrFr.a) + (E * ssrFr.rgb);
+#endif
 #endif
 
     // Combine all terms

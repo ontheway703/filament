@@ -82,6 +82,16 @@ fvkmemory::resource_ptr<VulkanFramebuffer> VulkanFboCache::getFramebuffer(FboKey
         return iter->second.handle;
     }
 
+    fvkmemory::resource_ptr<VulkanFramebuffer> fbh =
+            createFramebuffer(config, resManager, renderTarget);
+    mRenderPassRefCount[config.renderPass]++;
+    mFramebufferCache[config] = { fbh, mCurrentTime };
+    return fbh;
+}
+
+fvkmemory::resource_ptr<VulkanFramebuffer> VulkanFboCache::createFramebuffer(FboKey const& config,
+        fvkmemory::ResourceManager* resManager,
+        fvkmemory::resource_ptr<VulkanRenderTarget> renderTarget) const {
     // The attachment list contains: Color Attachments, Resolve Attachments, and Depth Attachment.
     // For simplicity, create an array that can hold the maximum possible number of attachments.
     // Note that this needs to have the same ordering as the corollary array in getRenderPass.
@@ -105,7 +115,7 @@ fvkmemory::resource_ptr<VulkanFramebuffer> VulkanFboCache::getFramebuffer(FboKey
     FVK_LOGD << "Creating framebuffer " << config.width << "x" << config.height << " "
         << "for render pass " << config.renderPass << ", "
         << "samples = " << int(config.samples) << ", "
-        << "depth = " << (config.depth ? 1 : 0) << ", "
+        << "depth = " << (config.depthStencil ? 1 : 0) << ", "
         << "attachmentCount = " << attachmentCount;
     #endif
 
@@ -118,23 +128,19 @@ fvkmemory::resource_ptr<VulkanFramebuffer> VulkanFboCache::getFramebuffer(FboKey
         .height = config.height,
         .layers = config.layers,
     };
-    mRenderPassRefCount[info.renderPass]++;
     VkFramebuffer framebuffer;
     VkResult error = vkCreateFramebuffer(mDevice, &info, VKALLOC, &framebuffer);
     FILAMENT_CHECK_POSTCONDITION(error == VK_SUCCESS) << "Unable to create framebuffer."
                                                      << " error=" << static_cast<int32_t>(error);
-    fvkmemory::resource_ptr<VulkanFramebuffer> fbh =
-            fvkmemory::resource_ptr<VulkanFramebuffer>::construct(resManager, mDevice, framebuffer,
-                    renderTarget);
-    mFramebufferCache[config] = { fbh, mCurrentTime };
-    return fbh;
+    return fvkmemory::resource_ptr<VulkanFramebuffer>::construct(resManager, mDevice, framebuffer,
+            renderTarget);
 }
 
 fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
         RenderPassKey const& config, fvkmemory::ResourceManager* resManager) noexcept {
     auto iter = mRenderPassCache.find(config);
     if (UTILS_LIKELY(iter != mRenderPassCache.end())) {
-        iter.value().timestamp = mCurrentTime;
+        iter.value().timestamp = mRenderPassTime;
         return iter->second.handle;
     }
     const bool hasSubpasses = config.subpassMask != 0;
@@ -259,20 +265,21 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
             colorAttachmentRefs[1][index].attachment = attachmentIndex;
         }
 
-        const TargetBufferFlags flag = TargetBufferFlags(int(TargetBufferFlags::COLOR0) << i);
-        const bool clear = any(config.clear & flag);
-        const bool discardStart = any(config.discardStart & flag);
-        const bool discardEnd = any(config.discardEnd & flag);
+        TargetBufferFlags const flag = TargetBufferFlags(int(TargetBufferFlags::COLOR0) << i);
+        bool const clear = any(config.clear & flag);
+        bool const discardStart = any(config.discardStart & flag);
+        bool const discardEnd = any(config.discardEnd & flag);
 
         attachments[attachmentIndex++] = {
             .format = config.colorFormat[i],
             .samples = (VkSampleCountFlagBits) config.samples,
             .loadOp = clear ? kClear : (discardStart ? kDontCare : kKeep),
-            .storeOp = (discardEnd || (config.usesLazilyAllocatedMemory & (1 << i))) ? kDisableStore : kEnableStore,
+            .storeOp = (discardEnd || (config.usesLazilyAllocatedMemory & (1 << i))) ? kDisableStore
+                                                                                     : kEnableStore,
             .stencilLoadOp = kDontCare,
             .stencilStoreOp = kDisableStore,
             .initialLayout = fvkutils::getVkLayout(VulkanLayout::COLOR_ATTACHMENT),
-            .finalLayout = fvkutils::getVkLayout(FINAL_COLOR_ATTACHMENT_LAYOUT),
+            .finalLayout = fvkutils::getVkLayout(VulkanLayout::COLOR_ATTACHMENT),
         };
     }
 
@@ -310,7 +317,7 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
             .stencilLoadOp = kDontCare,
             .stencilStoreOp = kDisableStore,
             .initialLayout = fvkutils::getVkLayout(VulkanLayout::COLOR_ATTACHMENT),
-            .finalLayout = fvkutils::getVkLayout(FINAL_COLOR_ATTACHMENT_LAYOUT),
+            .finalLayout = fvkutils::getVkLayout(VulkanLayout::COLOR_ATTACHMENT),
         };
     }
 
@@ -333,7 +340,7 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
             .stencilLoadOp = hasStencil ? (clearStencil ? kClear : (discardStartStencil ? kDontCare : kKeep)) : kDontCare,
             .stencilStoreOp = hasStencil ? (discardEndStencil ? kDisableStore : kEnableStore) : kDisableStore,
             .initialLayout = fvkutils::getVkLayout(config.initialDepthStencilLayout),
-            .finalLayout = fvkutils::getVkLayout(FINAL_DEPTH_STENCIL_ATTACHMENT_LAYOUT),
+            .finalLayout = fvkutils::getVkLayout(VulkanLayout::DEPTH_STENCIL_ATTACHMENT),
         };
     }
     renderPassInfo.attachmentCount = attachmentIndex;
@@ -345,7 +352,7 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
                                                       << " error=" << error;
     fvkmemory::resource_ptr<VulkanRenderPass> rph =
         fvkmemory::resource_ptr<VulkanRenderPass>::construct(resManager, mDevice, renderPass);
-    mRenderPassCache[config] = {rph, mCurrentTime};
+    mRenderPassCache[config] = {rph, mRenderPassTime};
 
 #if FVK_ENABLED(FVK_DEBUG_FBO_CACHE)
     FVK_LOGD << "Created render pass " << renderPass << " with ";
@@ -353,8 +360,8 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
         FVK_LOGD << (int) config.colorFormat[i] << " ";
     }
     FVK_LOGD << ", "
-             << "depth = " << config.depthFormat << ", "
-             << "initialDepthLayout = " << (int) config.initialDepthLayout << ", "
+             << "depth = " << config.depthStencilFormat << ", "
+             << "initialDepthLayout = " << (int) config.initialDepthStencilLayout << ", "
              << "samples = " << int(config.samples) << ", "
              << "needsResolveMask = " << int(config.needsResolveMask) << ", "
              << "usesLazilyAllocatedMemory = " << int(config.usesLazilyAllocatedMemory) << ", "
@@ -365,25 +372,36 @@ fvkmemory::resource_ptr<VulkanRenderPass> VulkanFboCache::getRenderPass(
     return rph;
 }
 
-void VulkanFboCache::resetFramebuffers() noexcept {
+void VulkanFboCache::evictAll() noexcept {
+    FVK_SYSTRACE_CONTEXT();
+    FVK_SYSTRACE_START("fbocache::evictAll");
+
+    // Only framebuffers are evicted, because they hold references to render targets and their
+    // textures. Render passes consume no GPU memory and are left to age out through gc().
+    // VulkanPipelineCache keys pipelines on the raw VkRenderPass handle, and gc() expires both on
+    // the same schedule. Destroying a render pass here would let the driver reuse its handle for
+    // an incompatible render pass while pipelines keyed on the old one are still cached.
     for (const auto& pair: mFramebufferCache) {
         mRenderPassRefCount[pair.first.renderPass]--;
     }
     mFramebufferCache.clear();
+
+    FVK_SYSTRACE_END();
 }
 
 void VulkanFboCache::terminate() noexcept {
-    resetFramebuffers();
+    for (const auto& pair: mFramebufferCache) {
+        mRenderPassRefCount[pair.first.renderPass]--;
+    }
+    mFramebufferCache.clear();
 
     mRenderPassRefCount.clear();
     mRenderPassCache.clear();
 }
 
-// Frees up old framebuffers and render passes, then nulls out their key.  Doesn't bother removing
-// the actual map entry since it is fairly small.
-void VulkanFboCache::gc() noexcept {
+void VulkanFboCache::gcFramebuffers() noexcept {
     FVK_SYSTRACE_CONTEXT();
-    FVK_SYSTRACE_START("fbocache::gc");
+    FVK_SYSTRACE_START("fbocache::gcFramebuffers");
 
     // If this is one of the first few frames, return early to avoid wrapping unsigned integers.
     ++mCurrentTime;
@@ -403,8 +421,21 @@ void VulkanFboCache::gc() noexcept {
         }
     }
 
-    if (UTILS_UNLIKELY(mCurrentTime > TIME_BEFORE_EVICTION)) {
-        const uint32_t evictTimeRp = mCurrentTime - TIME_BEFORE_EVICTION;
+    FVK_SYSTRACE_END();
+}
+
+// Frees up old framebuffers and render passes, then nulls out their key.  Doesn't bother removing
+// the actual map entry since it is fairly small.
+void VulkanFboCache::gc() noexcept {
+    FVK_SYSTRACE_CONTEXT();
+    FVK_SYSTRACE_START("fbocache::gc");
+
+    gcFramebuffers();
+
+    ++mRenderPassTime;
+
+    if (UTILS_UNLIKELY(mRenderPassTime > TIME_BEFORE_EVICTION)) {
+        const uint32_t evictTimeRp = mRenderPassTime - TIME_BEFORE_EVICTION;
         for (RenderPassMap::iterator iter = mRenderPassCache.begin();
                 iter != mRenderPassCache.end();) {
             const VkRenderPass handle = iter->second.handle->getVkRenderPass();

@@ -89,6 +89,7 @@ struct Material::BuilderDetails {
     const void* mPayload = nullptr;
     size_t mSize = 0;
     bool mDefaultMaterial = false;
+    bool mCopyPayload = true;
     int32_t mShBandsCount = 3;
     Builder::ShadowSamplingQuality mShadowSamplingQuality = Builder::ShadowSamplingQuality::LOW;
     UboBatchingMode mUboBatchingMode = UboBatchingMode::DEFAULT;
@@ -96,6 +97,10 @@ struct Material::BuilderDetails {
         CString,
         std::variant<int32_t, float, bool>> mConstantSpecializations;
 };
+
+FMaterial::StaticMaterialBuilder::StaticMaterialBuilder() {
+    mImpl->mCopyPayload = false;
+}
 
 FMaterial::DefaultMaterialBuilder::DefaultMaterialBuilder() {
     mImpl->mDefaultMaterial = true;
@@ -109,9 +114,9 @@ BuilderType::Builder::Builder(Builder&& rhs) noexcept = default;
 BuilderType::Builder& BuilderType::Builder::operator=(Builder const& rhs) noexcept = default;
 BuilderType::Builder& BuilderType::Builder::operator=(Builder&& rhs) noexcept = default;
 
-Material::Builder& Material::Builder::package(const void* payload, size_t const size) {
-    mImpl->mPayload = payload;
-    mImpl->mSize = size;
+Material::Builder& Material::Builder::package(utils::Slice<const uint8_t> payload) {
+    mImpl->mPayload = payload.data();
+    mImpl->mSize = payload.size();
     return *this;
 }
 
@@ -153,7 +158,7 @@ const char* toString(ShaderModel model) {
 
 Material* Material::Builder::build(Engine& engine) const {
     MaterialDefinition* r = downcast(engine).getMaterialCache().acquireMaterial(downcast(engine),
-            mImpl->mPayload, mImpl->mSize);
+            mImpl->mPayload, mImpl->mSize, mImpl->mCopyPayload);
     if (r) {
         return downcast(engine).createMaterial(*this, *r);
     }
@@ -175,7 +180,8 @@ FMaterial::FMaterial(FEngine& engine, const Builder& builder, MaterialDefinition
 
     mDepthPrecacheDisabled =
             driver.isWorkaroundNeeded(Workaround::DISABLE_DEPTH_PRECACHE_FOR_DEFAULT_MATERIAL);
-    mDefaultMaterial = engine.getDefaultMaterial();
+
+    mHasMotionVectorsVariant = computeHasMotionVectorsVariant();
 
     mPrograms.initializeForMaterial(engine, *this, processSpecializationConstants(builder));
 
@@ -183,7 +189,7 @@ FMaterial::FMaterial(FEngine& engine, const Builder& builder, MaterialDefinition
     // Register the material with matdbg.
     matdbg::DebugServer* server = downcast(engine).debug.server;
     if (UTILS_UNLIKELY(server)) {
-        auto const details = builder.mImpl;
+        auto const& details = builder.mImpl;
         mDebuggerId = server->addMaterial(mDefinition.name, details->mPayload, details->mSize, this);
     }
 #endif
@@ -218,24 +224,41 @@ void FMaterial::terminate(FEngine& engine) {
 #endif
 
     mPrograms.terminate(engine);
+
+    engine.getMaterialCache().releaseMaterial(engine, mDefinition);
 }
 
 filament::DescriptorSetLayout const& FMaterial::getPerViewDescriptorSetLayout(
         Variant const variant, bool const useVsmDescriptorSetLayout) const noexcept {
-    if (mDefinition.materialDomain == MaterialDomain::SURFACE) {
-        // `variant` is only sensical for MaterialDomain::SURFACE
-        if (Variant::isValidDepthVariant(variant)) {
-            return mEngine.getPerViewDescriptorSetLayoutDepthVariant();
-        }
-        if (Variant::isSSRVariant(variant)) {
-            return mEngine.getPerViewDescriptorSetLayoutSsrVariant();
-        }
+    if (mDefinition.isValidDepthVariant(variant)) {
+        return mEngine.getPerViewDescriptorSetLayoutDepthVariant();
+    }
+    if (mDefinition.isSSRVariant(variant)) {
+        return mEngine.getPerViewDescriptorSetLayoutSsrVariant();
     }
     // mDefinition.perViewDescriptorSetLayout{Vsm} is already resolved for MaterialDomain
     if (useVsmDescriptorSetLayout) {
         return mDefinition.perViewDescriptorSetLayoutS2d;
     }
     return mDefinition.perViewDescriptorSetLayoutPcf;
+}
+
+bool FMaterial::isValidProgram(Variant const variant, DynamicSpecConstKey const specKey,
+        ShaderModel const shaderModel, bool const isStereoSupported) const noexcept {
+    if (isSharedVariant(variant)) {
+        FMaterial const* const pDefaultMaterial = mEngine.getDefaultMaterial();
+        return pDefaultMaterial && pDefaultMaterial->getDefinition().isValidProgram(variant,
+                specKey, shaderModel, isStereoSupported);
+    }
+    return mDefinition.isValidProgram(variant, specKey, shaderModel, isStereoSupported);
+}
+
+bool FMaterial::computeHasMotionVectorsVariant() const noexcept {
+    // The SKN permutation isn't checked separately: it can only be missing with the `skinning`
+    // variant filter, and such materials already can't render skinned geometry in any pass.
+    return mDefinition.hasSurfaceVariants() &&
+           isValidProgram(Variant{ Variant::SPECIAL_MOT_VARIANT }, DynamicSpecConstKey{},
+                   mEngine.getShaderModel(), mEngine.isStereoSupported());
 }
 
 void FMaterial::compile(CompilerPriorityQueue const priority,
@@ -272,31 +295,29 @@ void FMaterial::compile(CompilerPriorityQueue const priority,
     ShaderModel const shaderModel = mEngine.getShaderModel();
     bool const isStereoSupported = driver.isStereoSupported();
     bool const isParallelShaderCompileSupported = driver.isParallelShaderCompileSupported();
-    bool const isMaterialLit = mDefinition.isVariantLit;
-    MaterialDomain const materialDomain = mDefinition.materialDomain;
 
     if (UTILS_LIKELY(isParallelShaderCompileSupported)) {
         for (auto const variant : variants) {
-            for (auto specKey : specKeys) {
-                specKey = DynamicSpecConstKey::filterProgramSpecKey(variant, specKey,
-                        materialDomain, isMaterialLit);
-                if (mDefinition.isValidProgram(variant, specKey, shaderModel, isStereoSupported)) {
+            for (auto const specKey : specKeys) {
+                auto const resolved = mDefinition.resolveProgram(variant, specKey);
+                if (isValidProgram(resolved.variant, resolved.specKey, shaderModel,
+                            isStereoSupported)) {
 #ifndef NDEBUG
                     FILAMENT_TRACING_EVENT(FILAMENT_TRACING_CATEGORY_FILAMENT,
                             "prepareProgram(variant found)",
                             "name", getName().c_str(),
-                            "variantKey", static_cast<uint32_t>(variant.key),
-                            "specKey", static_cast<uint32_t>(specKey.key),
+                            "variantKey", static_cast<uint32_t>(resolved.variant.key),
+                            "specKey", static_cast<uint32_t>(resolved.specKey.key),
                             "priority", static_cast<uint32_t>(priority));
 #endif
-                    mi->prepareProgram(driver, variant, specKey, priority);
+                    mi->prepareProgram(driver, resolved.variant, resolved.specKey, priority);
                 } else {
 #ifndef NDEBUG
                     FILAMENT_TRACING_EVENT(FILAMENT_TRACING_CATEGORY_FILAMENT,
                             "requested variant missing",
                             "name", getName().c_str(),
-                            "variantKey", static_cast<uint32_t>(variant.key),
-                            "specKey", static_cast<uint32_t>(specKey.key),
+                            "variantKey", static_cast<uint32_t>(resolved.variant.key),
+                            "specKey", static_cast<uint32_t>(resolved.specKey.key),
                             "priority", static_cast<uint32_t>(priority));
 #endif
                 }
@@ -305,13 +326,13 @@ void FMaterial::compile(CompilerPriorityQueue const priority,
 #ifndef NDEBUG
     } else {
         for (UTILS_UNUSED_WITHOUT_TRACING auto const variant : variants) {
-            for (UTILS_UNUSED_WITHOUT_TRACING auto specKey: specKeys) {
-                specKey = DynamicSpecConstKey::filterProgramSpecKey(variant, specKey,
-                        materialDomain, isMaterialLit);
+            for (UTILS_UNUSED_WITHOUT_TRACING auto const specKey: specKeys) {
+                UTILS_UNUSED_WITHOUT_TRACING auto const resolved =
+                        mDefinition.resolveProgram(variant, specKey);
                 FILAMENT_TRACING_EVENT(FILAMENT_TRACING_CATEGORY_FILAMENT,
                         "parallel compilation disabled", "name", getName().c_str(), "variantKey",
-                        static_cast<uint32_t>(variant.key), "specKey",
-                        static_cast<uint32_t>(specKey.key), "priority",
+                        static_cast<uint32_t>(resolved.variant.key), "specKey",
+                        static_cast<uint32_t>(resolved.specKey.key), "priority",
                         static_cast<uint32_t>(priority));
             }
         }
@@ -355,8 +376,7 @@ FMaterialInstance* FMaterial::createInstance(const char* name) const noexcept {
 
 FMaterialInstance* FMaterial::getDefaultInstance() noexcept {
     if (UTILS_UNLIKELY(!mDefaultMaterialInstance)) {
-        mDefaultMaterialInstance =
-                mEngine.createMaterialInstance(this, mDefinition.name.c_str());
+        mDefaultMaterialInstance = mEngine.createMaterialInstance(this, nullptr);
         mDefaultMaterialInstance->setDefaultInstance(true);
     }
     return mDefaultMaterialInstance;

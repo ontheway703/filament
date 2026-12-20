@@ -6,3 +6,5 @@
 appropriate header in [RELEASE_NOTES.md](./RELEASE_NOTES.md).
 
 ## Release notes for next branch cut
+
+- gltfio_ext shares morph target data across instances, restores the bind pose between clips, and samples STEP boundaries and single-key tracks correctly.

@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <array>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -104,7 +105,7 @@ TextureCacheDisposerInterface::~TextureCacheDisposerInterface() = default;
 // ------------------------------------------------------------------------------------------------
 
 size_t TextureCache::TextureKey::getSize() const noexcept {
-    size_t const pixelCount = width * height * depth;
+    size_t const pixelCount = size_t(width) * height * depth;
     size_t size = pixelCount * FTexture::getFormatSize(format);
     size_t const s = std::max(uint8_t(1), samples);
     if (s > 1) {
@@ -196,8 +197,8 @@ TextureHandle TextureCache::createTexture(StaticString const name,
             if (mDebugger && mDebugger->checkRecentEviction(key, evictedName, reason)) {
                 const char* reasonStr = "";
                 switch (reason) {
-                    case EvictionReason::SKIPPED_FRAME:
-                        reasonStr = "it was evicted when a frame was skipped";
+                    case EvictionReason::FORCED_EVICTION:
+                        reasonStr = "it was explicitly evicted";
                         break;
                     case EvictionReason::AGED_OUT:
                         reasonStr = "it aged out (unused for too many frames)";
@@ -250,45 +251,63 @@ void TextureCache::destroyTexture(TextureHandle const h) noexcept {
     }
 }
 
-void TextureCache::gc(bool const skippedFrame) noexcept {
-    // this is called regularly -- usually once per frame
-
-    // increase our age at each (non-skipped) frame
-    const size_t age = mAge;
-    if (!skippedFrame) {
-        mAge++;
+void TextureCache::gc(CachePolicy const policy) noexcept {
+    // This is called regularly -- usually once per frame.
+    if (policy == CachePolicy::KEEP) {
+        return;
     }
-
-    // Purging strategy:
-    //  - remove all entries older than MAX_AGE_SKIPPED_FRAME when skipping a frame
-    //  - remove entries older than mCacheMaxAgeSoft
-    //      - remove only MAX_EVICTION_COUNT entry per gc(),
-    //  - look for the number of unique resource ages present in the cache (this basically gives
-    //    us how many buckets of resources we have corresponding to previous frames.
-    //      - remove all resources that have an age older than the MAX_UNIQUE_AGE_COUNT'th bucket
 
     auto& textureCache = mTextureCache;
 
-    // when skipping a frame, the maximum age to keep in the cache
-    constexpr size_t MAX_AGE_SKIPPED_FRAME = 1;
+    if (policy == CachePolicy::EVICT_ALL) {
+        for (auto it = textureCache.begin(); it != textureCache.end();) {
+            it = purge(it, EvictionReason::FORCED_EVICTION);
+        }
+#if FILAMENT_TEXTURE_CACHE_DEBUG
+        if (mDebugger) {
+            mDebugger->ageRecentEvictions(mAge);
+        }
+#endif
+        return;
+    }
 
-    // maximum entry count to evict per GC, under the mCacheMaxAgeSoft limit
+    // Increase our age at each aged frame.
+    const size_t age = mAge;
+    mAge++;
+
+    // Purging strategy (CachePolicy::AGE):
+    //  - remove entries older than mCacheMaxAge (soft limit)
+    //      - remove only MAX_EVICTION_COUNT entry per gc(),
+    //  - remove all entries older than mCacheMaxAge + HARD_MAX_AGE_OFFSET (hard limit)
+    //  - look for the number of unique resource ages present in the cache (this basically gives
+    //    us how many buckets of resources we have corresponding to previous frames).
+    //      - remove all resources that have an age older than the MAX_UNIQUE_AGE_COUNT'th bucket.
+
+    // maximum entry count to evict per GC, under the soft mCacheMaxAge limit
     constexpr size_t MAX_EVICTION_COUNT = 1;
 
     // maximum number of unique ages in the cache
     constexpr size_t MAX_UNIQUE_AGE_COUNT = 3;
 
+    // grace period (in frames) beyond mCacheMaxAge before all expired entries are hard-evicted
+    constexpr size_t HARD_MAX_AGE_OFFSET = MAX_UNIQUE_AGE_COUNT - 1;
+    size_t const cacheMaxAgeHard =
+            (mCacheMaxAge > std::numeric_limits<size_t>::max() - HARD_MAX_AGE_OFFSET)
+                    ? std::numeric_limits<size_t>::max()
+                    : mCacheMaxAge + HARD_MAX_AGE_OFFSET;
+
     bitset32 ages;
     uint32_t evictedCount = 0;
     for (auto it = textureCache.begin(); it != textureCache.end();) {
         size_t const ageDiff = age - it->second.age;
-        if ((ageDiff >= MAX_AGE_SKIPPED_FRAME && skippedFrame) ||
-            (ageDiff >= mCacheMaxAge && evictedCount < MAX_EVICTION_COUNT)) {
-            evictedCount++;
-            auto const reason = (ageDiff >= MAX_AGE_SKIPPED_FRAME && skippedFrame)
-                    ? EvictionReason::SKIPPED_FRAME
-                    : EvictionReason::AGED_OUT;
-            it = purge(it, reason);
+        bool const evictHardAgedOut = ageDiff >= cacheMaxAgeHard;
+        bool const evictSoftAgedOut = !evictHardAgedOut &&
+                ageDiff >= mCacheMaxAge && evictedCount < MAX_EVICTION_COUNT;
+        if (evictHardAgedOut || evictSoftAgedOut) {
+            if (evictSoftAgedOut) {
+                evictedCount++;
+            }
+            it = purge(it, EvictionReason::AGED_OUT);
         } else {
             // build the set of ages present in the cache after eviction
             ages.set(std::min(size_t(31), ageDiff));
@@ -296,13 +315,13 @@ void TextureCache::gc(bool const skippedFrame) noexcept {
         }
     }
 
-    // if we have MAX_UNIQUE_AGE_COUNT ages or more, we evict all the resources that
+    // if we have more than MAX_UNIQUE_AGE_COUNT ages, we evict all the resources that
     // are older than the MAX_UNIQUE_AGE_COUNT'th age.
-    if (!skippedFrame && ages.count() >= MAX_UNIQUE_AGE_COUNT) {
+    if (ages.count() > MAX_UNIQUE_AGE_COUNT) {
         uint32_t bits = ages.getValue();
         // remove from the set the ages we keep
-        for (size_t i = 0; i < MAX_UNIQUE_AGE_COUNT - 1; i++) {
-            bits &= ~(1 << ctz(bits));
+        for (size_t i = 0; i < MAX_UNIQUE_AGE_COUNT; i++) {
+            bits &= ~(1u << ctz(bits));
         }
         size_t const maxAge = ctz(bits);
         for (auto it = textureCache.begin(); it != textureCache.end();) {

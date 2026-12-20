@@ -45,6 +45,7 @@
 #include <utils/ImmutableCString.h>
 #include <utils/Panic.h>
 
+#include <algorithm>
 #include <chrono>
 #include <mutex>
 #ifndef NDEBUG
@@ -65,7 +66,6 @@ namespace filament::backend {
 
 namespace {
 
-static constexpr uint8_t MAX_TICKS_BETWEEN_GC = 3;
 void updateYUVStagingTexture(VulkanPlatform* platform, VulkanCommandBuffer& commands,
         resource_ptr<VulkanTexture> texture) {
     Platform::ExternalImageHandle externalHandle = texture->getYUVStagingHandle();
@@ -157,12 +157,27 @@ VmaAllocator createAllocator(VkInstance instance, VkPhysicalDevice physicalDevic
         .vkCreateImage = vkCreateImage,
         .vkDestroyImage = vkDestroyImage,
         .vkCmdCopyBuffer = vkCmdCopyBuffer,
-        .vkGetBufferMemoryRequirements2KHR = vkGetBufferMemoryRequirements2KHR,
-        .vkGetImageMemoryRequirements2KHR = vkGetImageMemoryRequirements2KHR,
-        .vkGetPhysicalDeviceMemoryProperties2KHR = vkGetPhysicalDeviceMemoryProperties2KHR,
-        .vkGetPhysicalDeviceProperties2KHR = vkGetPhysicalDeviceProperties2KHR,
+        // With vulkanApiVersion 1.1, VMA reads the core 1.1 functions from these *KHR slots.
+        .vkGetBufferMemoryRequirements2KHR = vkGetBufferMemoryRequirements2,
+        .vkGetImageMemoryRequirements2KHR = vkGetImageMemoryRequirements2,
+        .vkBindBufferMemory2KHR = vkBindBufferMemory2,
+        .vkBindImageMemory2KHR = vkBindImageMemory2,
+        .vkGetPhysicalDeviceMemoryProperties2KHR = vkGetPhysicalDeviceMemoryProperties2,
+        .vkGetPhysicalDeviceProperties2KHR = vkGetPhysicalDeviceProperties2,
 #endif
     };
+
+    // Target Vulkan 1.1, Filament's minimum, so VMA honors the driver's dedicated allocation hints.
+    // Disabled on ARM for now: Mali only flags transient attachments, which are already dedicated,
+    // and on a Pixel 6 Pro the hints left 90-280 MB of unused VMA block space versus about 23 MB
+    // without them.
+    VkPhysicalDeviceProperties physicalDeviceProperties;
+    vkGetPhysicalDeviceProperties(physicalDevice, &physicalDeviceProperties);
+    bool const isARM = physicalDeviceProperties.vendorID == 0x13B5;
+    uint32_t const vmaApiVersion = isARM ? VK_API_VERSION_1_0
+                                         : VK_MAKE_API_VERSION(0, FVK_REQUIRED_VERSION_MAJOR,
+                                                   FVK_REQUIRED_VERSION_MINOR, 0);
+
     VmaAllocatorCreateInfo const allocatorInfo{
         // Disable the internal VMA synchronization because the backend is singled threaded.
         // Improve CPU performance when using VMA functions. The backend will guarantee that all
@@ -172,6 +187,7 @@ VmaAllocator createAllocator(VkInstance instance, VkPhysicalDevice physicalDevic
         .device = device,
         .pVulkanFunctions = &funcs,
         .instance = instance,
+        .vulkanApiVersion = vmaApiVersion,
     };
     vmaCreateAllocator(&allocatorInfo, &allocator);
     return allocator;
@@ -194,25 +210,6 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugReportCallback(VkDebugReportFlagsEXT flags,
     return VK_FALSE;
 }
 #endif // FVK_ENABLED(FVK_DEBUG_VALIDATION)
-
-#if FVK_ENABLED(FVK_DEBUG_DEBUG_UTILS) && FVK_ENABLED(FVK_DEBUG_VALIDATION)
-VKAPI_ATTR VkBool32 VKAPI_CALL debugUtilsCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-        VkDebugUtilsMessageTypeFlagsEXT types, const VkDebugUtilsMessengerCallbackDataEXT* cbdata,
-        void* pUserData) {
-    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
-        FVK_LOGE << "VULKAN ERROR: (" << cbdata->pMessageIdName << ") " << cbdata->pMessage;
-    } else {
-        // TODO: emit best practices warnings about aggressive pipeline barriers.
-        if (strstr(cbdata->pMessage, "ALL_GRAPHICS_BIT")
-                || strstr(cbdata->pMessage, "ALL_COMMANDS_BIT")) {
-            return VK_FALSE;
-        }
-        FVK_LOGW << "VULKAN WARNING: (" << cbdata->pMessageIdName << ") " << cbdata->pMessage;
-    }
-    FVK_LOGE << "";
-    return VK_FALSE;
-}
-#endif // FVK_ENABLED(FVK_DEBUG_DEBUG_UTILS)
 
 static CallbackHandler::Callback syncCallbackWrapper = [](void* userData) {
     std::unique_ptr<VulkanSync::CallbackData> cbData(
@@ -246,64 +243,6 @@ inline VulkanYcbcrConversionCache::Params getYcbcrConversionParams(const VulkanP
 
 }// anonymous namespace
 
-#if FVK_ENABLED(FVK_DEBUG_DEBUG_UTILS)
-using DebugUtils = VulkanDriver::DebugUtils;
-DebugUtils* DebugUtils::mSingleton = nullptr;
-
-DebugUtils::DebugUtils(VkInstance instance, VkDevice device, VulkanContext const& context)
-    : mInstance(instance),
-      mDevice(device),
-      mEnabled(context.isDebugUtilsSupported()) {
-
-#if FVK_ENABLED(FVK_DEBUG_VALIDATION)
-    // Also initialize debug utils messenger here
-    if (mEnabled) {
-        VkDebugUtilsMessengerCreateInfoEXT const createInfo = {
-                .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
-                .pNext = nullptr,
-                .flags = 0,
-                .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT
-                                   | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
-                .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT
-                               | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT,
-                .pfnUserCallback = debugUtilsCallback,
-        };
-        VkResult result = vkCreateDebugUtilsMessengerEXT(instance, &createInfo,
-                VKALLOC, &mDebugMessenger);
-        FILAMENT_CHECK_POSTCONDITION(result == VK_SUCCESS)
-                << "Unable to create Vulkan debug messenger. error="
-                << static_cast<int32_t>(result);
-    }
-#endif // FVK_ENABLED(FVK_DEBUG_VALIDATION)
-}
-
-DebugUtils* DebugUtils::get() {
-    assert_invariant(DebugUtils::mSingleton);
-    return DebugUtils::mSingleton;
-}
-
-DebugUtils::~DebugUtils() {
-    if (mDebugMessenger) {
-        vkDestroyDebugUtilsMessengerEXT(mInstance, mDebugMessenger, VKALLOC);
-    }
-}
-
-void DebugUtils::setName(VkObjectType type, uint64_t handle, char const* name) {
-    auto impl = DebugUtils::get();
-    if (!impl->mEnabled) {
-        return;
-    }
-    VkDebugUtilsObjectNameInfoEXT const info = {
-            .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
-            .pNext = nullptr,
-            .objectType = type,
-            .objectHandle = handle,
-            .pObjectName = name,
-    };
-    vkSetDebugUtilsObjectNameEXT(impl->mDevice, &info);
-}
-#endif // FVK_ENABLED(FVK_DEBUG_DEBUG_UTILS)
-
 Dispatcher VulkanDriver::getDispatcher() const noexcept {
     return ConcreteDispatcher<VulkanDriver>::make();
 }
@@ -333,19 +272,23 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
                   mPlatform->getGraphicsQueueFamilyIndex(), mPlatform->getProtectedGraphicsQueue(),
                   mPlatform->getProtectedGraphicsQueueFamilyIndex(), mContext, &mSemaphoreManager),
           mPipelineLayoutCache(mPlatform->getDevice()),
-          mPipelineCache(*this, mPlatform->getDevice(), mContext),
-          mStagePool(mAllocator, &mResourceManager, &mCommands,
+          mPipelineCache(*this, *mPlatform, mContext),
+          mStagePool(mAllocator, &mResourceManager, &mCommands, mPlatform->getPhysicalDevice(),
                   &mContext.getPhysicalDeviceLimits()),
           mBufferCache(mContext, mResourceManager, mAllocator),
+          mSmallImagePool(mAllocator, mContext),
           mFramebufferCache(mPlatform->getDevice(),
                   mPlatform->getCustomization().timeBeforeEvictionFbo),
           mYcbcrConversionCache(mPlatform->getDevice()),
           mSamplerCache(mPlatform->getDevice()),
           mBlitter(mPlatform->getPhysicalDevice(), &mCommands),
-          mReadPixels(mPlatform->getDevice()),
+          mReadPixels(mPlatform->getDevice(), mContext, mPlatform->getGraphicsQueue(),
+                  mPlatform->getGraphicsQueueFamilyIndex(),
+                  [this](PixelBufferDescriptor&& pbd) { scheduleDestroy(std::move(pbd)); }),
           mDescriptorSetLayoutCache(mPlatform->getDevice(), &mResourceManager),
-          mDescriptorSetCache(mPlatform->getDevice(), &mResourceManager),
-          mQueryManager(mPlatform->getDevice()),
+          mDescriptorSetCache(mPlatform->getDevice(), &mResourceManager,
+                  mCommands.getAgeCounter()),
+          mQueryManager(mContext, mPlatform->getDevice()),        
           mExternalImageManager(&mSamplerCache, &mYcbcrConversionCache, &mDescriptorSetCache,
                   &mDescriptorSetLayoutCache),
           mStreamedImageManager(&mExternalImageManager),
@@ -367,18 +310,16 @@ VulkanDriver::VulkanDriver(VulkanPlatform* platform, VulkanContext& context,
         // explicit synchronization model make the ThreadWorker hard to implement without
         // significant infrastructure refactor (transfer queues, thread-safe VMA, etc), which will
         // be done in Phase 2.
-        mJobWorker = AmortizationWorker::create(mJobQueue);
+        mJobWorker = AmortizationWorker::create(mJobQueue, driverConfig.asynchronousFrameBudget);
     }
 
-#if FVK_ENABLED(FVK_DEBUG_DEBUG_UTILS)
-    DebugUtils::mSingleton =
-            new DebugUtils(mPlatform->getInstance(), mPlatform->getDevice(), mContext);
-#endif
+    mContext.getDebugUtils().init(mPlatform->getInstance(), mPlatform->getDevice(),
+            mContext.isDebugUtilsEnabled());
 
 #if FVK_ENABLED(FVK_DEBUG_VALIDATION)
     UTILS_UNUSED const PFN_vkCreateDebugReportCallbackEXT createDebugReportCallback
             = vkCreateDebugReportCallbackEXT;
-    if (!mContext.isDebugUtilsSupported() && createDebugReportCallback) {
+    if (!mContext.isDebugUtilsEnabled() && createDebugReportCallback) {
         VkDebugReportCallbackCreateInfoEXT const cbinfo = {
                 .sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT,
                 .flags = VK_DEBUG_REPORT_WARNING_BIT_EXT | VK_DEBUG_REPORT_ERROR_BIT_EXT,
@@ -453,16 +394,11 @@ utils::FixedCapacityVector<ShaderLanguage> VulkanDriver::getShaderLanguages(
 
 void VulkanDriver::terminate() {
     // Flush all pending asynchronous tasks. Some tasks may end up posting follow-up operations to
-    // the `ServiceThread` (e.g., via CountdownCallbackHandler or any user-provided handlers). So we
-    // early stop the ServiceThread to ensure these are processed as well. Tasks posted to the main
-    // thread (due to no user handler) during this process are handled later by `Driver::purge`
-    // within `FEngine::shutdown`.
+    // the `ServiceThread` (e.g., via CountdownCallbackHandler or any user-provided handlers), which
+    // is stopped at the end of this method. Tasks posted to the main thread (due to no user
+    // handler) during this process are handled later by `Driver::purge` within `FEngine::shutdown`.
     if (getJobWorker()) {
         getJobWorker()->terminate();
-    }
-    if constexpr (UTILS_HAS_THREADING) {
-        // Flush any callbacks the drained jobs posted via scheduleCallback().
-        stopServiceThread();
     }
 
     // Flush and wait here to make sure all queued commands are executed and resources that are tied
@@ -482,6 +418,9 @@ void VulkanDriver::terminate() {
     mStagePool.gc();
 
     mCommands.terminate();
+
+    // Must come before mResourceManager: this holds resource_ptrs to textures and descriptor sets.
+    mStreamedImageManager.terminate();
 
     // Must come before samplerCache, ycbcrConversionCache, descriptorSetCache,
     // descriptorSetLayoutCache
@@ -513,36 +452,32 @@ void VulkanDriver::terminate() {
     mResourceManager.print();
 #endif
 
+    // All textures must have been destroyed by now so that their allocations have been returned to
+    // the pool. The pool must be destroyed before the allocator.
+    mSmallImagePool.terminate();
+
     vmaDestroyAllocator(mAllocator);
 
     if (mDebugCallback) {
         vkDestroyDebugReportCallbackEXT(mPlatform->getInstance(), mDebugCallback, VKALLOC);
     }
 
-#if FVK_ENABLED(FVK_DEBUG_DEBUG_UTILS)
-    assert_invariant(DebugUtils::mSingleton);
-    delete DebugUtils::mSingleton;
-#endif
+    mContext.getDebugUtils().terminate();
 
     mPlatform->terminate();
+
+    if constexpr (UTILS_HAS_THREADING) {
+        // Stop last so the callbacks scheduled above, by finish(0)'s readPixels drain and by
+        // mPipelineCache.terminate(), are still dispatched on the ServiceThread.
+        stopServiceThread();
+    }
 }
 
 void VulkanDriver::tick(int) {
     mCommands.updateFences();
 
-    if (getJobWorker()) {
-        // This number is randomly/heuristically chosen. Consider making the number optional.
-        getJobWorker()->process(5);
-    }
-
-    // If the Renderer is skipping a lot of frames, it's possible for
-    // commands to accumulate, since we only flush command buffers if
-    // driver.flush() is called, or in endFrame(). This ensures that
-    // flush and gc run regularly, even during skipped frames.
-    if (++mTicksSinceLastGc == MAX_TICKS_BETWEEN_GC) {
-        flush();
-        collectGarbage(); // Resets mTicksSinceLastGc to 0.
-    }
+    // Destroy the resources of the readbacks that completed on the readPixels thread.
+    mReadPixels.gc();
 }
 
 // Garbage collection should not occur too frequently, only about once per frame. Internally, the
@@ -551,7 +486,6 @@ void VulkanDriver::tick(int) {
 // been destroyed for safe destruction, due to outstanding command buffers and triple buffering.
 void VulkanDriver::collectGarbage() {
     FVK_SYSTRACE_SCOPE();
-    mTicksSinceLastGc = 0;
 
     // Command buffers need to be submitted and completed before other resources can be gc'd.
     mCommands.gc();
@@ -595,13 +529,80 @@ void VulkanDriver::setFrameCompletedCallback(Handle<HwSwapChain> sch,
         CallbackHandler* handler, utils::Invocable<void(void)>&& callback) {
 }
 
+bool VulkanDriver::isPresentationTimeSupported() {
+    return mPlatform->isPresentationTimeSupported();
+}
+
 void VulkanDriver::setPresentationTime(int64_t monotonic_clock_ns) {
+    mPlatform->setPresentationTime(monotonic_clock_ns);
 }
 
 void VulkanDriver::endFrame(uint32_t frameId) {
     FVK_PROFILE_MARKER(PROFILE_NAME_ENDFRAME);
     endCommandRecording();
     collectGarbage();
+
+    // Queued async jobs run after the frame's own work.
+    if (getJobWorker()) {
+        getJobWorker()->processFrame();
+    }
+}
+
+void VulkanDriver::skipFrame(SkipFrameFlags const flags) {
+    assert_invariant(!(any(flags & SkipFrameFlags::KEEP_CACHES) &&
+                       any(flags & SkipFrameFlags::EVICT_CACHES)));
+
+    // Run amortized async jobs before flushing and reclaiming so any commands or staging
+    // allocations they record are submitted below and any async dec() jobs are reclaimed.
+    if (none(flags & SkipFrameFlags::DEFER_ASYNC_WORK) && getJobWorker()) {
+        getJobWorker()->processFrame();
+    }
+
+    // Submit any pending transfer or transition commands recorded outside a frame.
+    endCommandRecording();
+
+    // Fence polling, readback cleanup, command buffer recycling, and resetting the transient
+    // descriptor-set stash do not evict reusable caches or advance frame-aging counters. Run them
+    // unconditionally so completed GPU work and explicitly destroyed handles can be reclaimed
+    // regardless of flags, and before mResourceManager.gc()/drain() below.
+    mCommands.updateFences();
+    mReadPixels.gc();
+    mCommands.gc();
+    mDescriptorSetCache.gc();
+
+    if (any(flags & SkipFrameFlags::KEEP_CACHES)) {
+        mResourceManager.gc();
+        mStagePool.reclaimCompleted();
+    } else if (any(flags & SkipFrameFlags::EVICT_CACHES)) {
+        // Evict framebuffers first, then drain ResourceManager so retired staging segments,
+        // stage images, pooled buffers, and framebuffer -> render target -> texture chains are
+        // all freed before pool eviction runs.
+        mFramebufferCache.evictAll();
+        mResourceManager.drain();
+        mStagePool.evictAll();
+        mBufferCache.evictAll();
+    } else {
+        // Free what the retired command buffers released so the stage pool sees completed
+        // segments as empty, then age out ref-counted transient caches.
+        mResourceManager.gc();
+        mStagePool.gc();
+        mBufferCache.gc();
+        mFramebufferCache.gcFramebuffers();
+        mResourceManager.gc();
+    }
+
+    // Do not advance mPipelineCache (or render passes in mFramebufferCache, which mPipelineCache
+    // keys on by raw VkRenderPass handle) during skipFrame(): unlike ref-counted resources
+    // retained by VulkanCommandBuffer, VkPipeline objects rely on FVK_MAX_PIPELINE_AGE command
+    // buffer submissions to know they are no longer in flight, so unthrottled skips without GPU
+    // progress would destroy pipelines still referenced by in-flight command buffers.
+    // TODO: Make VkPipeline ref-counted (like VulkanFramebuffer and VulkanRenderPass) and
+    // acquired by VulkanCommandBuffer so pipeline eviction can be gated on command buffer
+    // completion.
+
+#if FVK_ENABLED(FVK_DEBUG_RESOURCE_LEAK)
+    mResourceManager.print();
+#endif
 }
 
 void VulkanDriver::updateDescriptorSetBuffer(
@@ -611,6 +612,11 @@ void VulkanDriver::updateDescriptorSetBuffer(
         uint32_t offset,
         uint32_t size) {
     FVK_SYSTRACE_SCOPE();
+    // Validate at entry: `binding` comes from the material file and may be out of range.
+    if (UTILS_VERY_UNLIKELY(binding >= VulkanDescriptorSetLayout::MAX_BINDINGS)) {
+        return;
+    }
+
     auto set = resource_ptr<VulkanDescriptorSet>::cast(&mResourceManager, dsh);
     auto buffer = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
     mDescriptorSetCache.updateBuffer(set, binding, buffer, offset, size);
@@ -622,10 +628,17 @@ void VulkanDriver::updateDescriptorSetTexture(
         backend::TextureHandle th,
         SamplerParams params) {
     FVK_SYSTRACE_SCOPE();
+    // See updateDescriptorSetBuffer(). Checking here also covers the external image and streamed
+    // image managers below, which store `binding` and apply the update later on, outside of the
+    // descriptor set cache.
+    if (UTILS_VERY_UNLIKELY(binding >= VulkanDescriptorSetLayout::MAX_BINDINGS)) {
+        return;
+    }
+
     auto set = resource_ptr<VulkanDescriptorSet>::cast(&mResourceManager, dsh);
     auto texture = resource_ptr<VulkanTexture>::cast(&mResourceManager, th);
 
-    if (UTILS_UNLIKELY(mExternalImageManager.isExternallySampledTexture(texture))) {
+    if (UTILS_UNLIKELY(texture->isExternallySampled())) {
         mExternalImageManager.bindExternallySampledTexture(set, binding, texture, params);
         mAppState.hasBoundExternalImages = true;
         set->isAnExternalSamplerBound = true;
@@ -648,8 +661,6 @@ void VulkanDriver::updateDescriptorSetTexture(
         };
         VkSampler const vksampler = mSamplerCache.getSampler(cacheParams);
         mDescriptorSetCache.updateSampler(set, binding, texture, vksampler);
-        mExternalImageManager.clearTextureBinding(set, binding);
-        mStreamedImageManager.unbindStreamedTexture(set, binding);
     }
 }
 
@@ -673,6 +684,10 @@ void VulkanDriver::flush(int) {
 void VulkanDriver::finish(int dummy) {
     FVK_SYSTRACE_SCOPE();
 
+    if (getJobWorker()) {
+        getJobWorker()->drain();
+    }
+
     endCommandRecording();
 
     // It's not enough to wait on the fences of the buffers submitted.  Present calls are
@@ -685,6 +700,10 @@ void VulkanDriver::finish(int dummy) {
 
     // This wait() is still necessary to update the fence status.
     mCommands.wait();
+
+    // Every command buffer has completed, so reclaim them now. This releases their ages, which
+    // lets the buffer updates that follow finish() take the staging buffer bypass.
+    mCommands.gc();
 
     mReadPixels.runUntilComplete();
 }
@@ -751,16 +770,13 @@ void VulkanDriver::createVertexBufferR(Handle<HwVertexBuffer> vbh, uint32_t vert
 
 void VulkanDriver::createVertexBufferAsyncR(Handle<HwVertexBuffer> vbh, uint32_t vertexCount,
         Handle<HwVertexBufferInfo> vbih, CallbackHandler* handler,
-        CallbackHandler::Callback callback, void* user, utils::ImmutableCString&& tag) {
+        AsyncCallback callback, void* user, utils::ImmutableCString&& tag) {
     FVK_SYSTRACE_SCOPE();
 
     // This doesn't allocate GPU memory yet, so call it synchronously on the backend thread.
     createVertexBufferCommon(vbh, vertexCount, vbih, /* asynchronous = */ true, std::move(tag));
 
-    assert_invariant(getJobQueue());
-    getJobQueue()->push([this, handler, callback, user]() {
-        scheduleCallback(handler, user, callback);
-    });
+    scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
 }
 
 void VulkanDriver::destroyVertexBuffer(Handle<HwVertexBuffer> vbh) {
@@ -799,7 +815,7 @@ void VulkanDriver::createIndexBufferR(Handle<HwIndexBuffer> ibh, ElementType ele
 
 void VulkanDriver::createIndexBufferAsyncR(Handle<HwIndexBuffer> ibh, ElementType elementType,
         uint32_t indexCount, BufferUsage usage, CallbackHandler* handler,
-        CallbackHandler::Callback callback, void* user, utils::ImmutableCString&& tag) {
+        AsyncCallback callback, void* user, utils::ImmutableCString&& tag) {
     FVK_SYSTRACE_SCOPE();
 
     // Create the resource synchronously on the backend thread because:
@@ -809,10 +825,7 @@ void VulkanDriver::createIndexBufferAsyncR(Handle<HwIndexBuffer> ibh, ElementTyp
     createIndexBufferCommon(ibh, elementType, indexCount, /* asynchronous = */ true,
             std::move(tag));
 
-    assert_invariant(getJobQueue());
-    getJobQueue()->push([this, handler, callback, user]() {
-        scheduleCallback(handler, user, callback);
-    });
+    scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
 }
 
 void VulkanDriver::destroyIndexBuffer(Handle<HwIndexBuffer> ibh) {
@@ -851,7 +864,7 @@ void VulkanDriver::createBufferObjectR(Handle<HwBufferObject> boh, uint32_t byte
 
 void VulkanDriver::createBufferObjectAsyncR(Handle<HwBufferObject> boh, uint32_t byteCount,
         BufferObjectBinding bindingType, BufferUsage usage, CallbackHandler* handler,
-        CallbackHandler::Callback callback, void* user, utils::ImmutableCString&& tag) {
+        AsyncCallback callback, void* user, utils::ImmutableCString&& tag) {
     FVK_SYSTRACE_SCOPE();
 
     // Create the resource synchronously on the backend thread because:
@@ -861,10 +874,7 @@ void VulkanDriver::createBufferObjectAsyncR(Handle<HwBufferObject> boh, uint32_t
     createBufferObjectCommon(boh, byteCount, bindingType, usage, /* asynchronous = */ true,
             std::move(tag));
 
-    assert_invariant(getJobQueue());
-    getJobQueue()->push([this, handler, callback, user]() {
-        scheduleCallback(handler, user, callback);
-    });
+    scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
 }
 
 void VulkanDriver::destroyBufferObject(Handle<HwBufferObject> boh) {
@@ -889,7 +899,7 @@ void VulkanDriver::createTextureCommon(Handle<HwTexture> th, SamplerType target,
         TextureUsage usage, bool asynchronous, utils::ImmutableCString&& tag) {
     auto texture = resource_ptr<VulkanTexture>::make(&mResourceManager, th, mPlatform->getDevice(),
             mPlatform->getPhysicalDevice(), mContext, mAllocator, &mResourceManager, &mCommands,
-            target, levels, format, samples, w, h, depth, usage, mStagePool);
+            target, levels, format, samples, w, h, depth, usage, mStagePool, mSmallImagePool);
 
     // Do transition to default layout.
     VulkanCommandBuffer& commandsBuf = mCommands.get();
@@ -912,19 +922,16 @@ void VulkanDriver::createTextureR(Handle<HwTexture> th, SamplerType target, uint
 
 void VulkanDriver::createTextureAsyncR(Handle<HwTexture> th, SamplerType target, uint8_t levels,
         TextureFormat format, uint8_t samples, uint32_t w, uint32_t h, uint32_t depth,
-        TextureUsage usage, CallbackHandler* handler, CallbackHandler::Callback callback,
+        TextureUsage usage, CallbackHandler* handler, AsyncCallback callback,
         void* user, utils::ImmutableCString&& tag) {
     FVK_SYSTRACE_SCOPE();
 
-    // This directly allocate GPU memory (not via VMA) and is executed on the backend thread for now.
+    // Executed on the backend thread for now.
     // NOTE: We could improve this by using the JobQueue in Phase 2.
     createTextureCommon(th, target, levels, format, samples, w, h, depth, usage,
             /* asynchronous = */ true, std::move(tag));
 
-    assert_invariant(getJobQueue());
-    getJobQueue()->push([this, handler, callback, user]() {
-        scheduleCallback(handler, user, callback);
-    });
+    scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
 }
 
 void VulkanDriver::createTextureViewR(Handle<HwTexture> th, Handle<HwTexture> srch,
@@ -959,16 +966,13 @@ void VulkanDriver::createTextureViewSwizzleR(Handle<HwTexture> th, Handle<HwText
 void VulkanDriver::createTextureViewSwizzleAsyncR(Handle<HwTexture> th, Handle<HwTexture> srch,
         backend::TextureSwizzle r, backend::TextureSwizzle g, backend::TextureSwizzle b,
         backend::TextureSwizzle a, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user, utils::ImmutableCString&& tag) {
+        AsyncCallback const callback, void* user, utils::ImmutableCString&& tag) {
     FVK_SYSTRACE_SCOPE();
 
     // This doesn't allocate GPU memory yet, so call it synchronously on the backend thread.
     createTextureViewSwizzleCommon(th, srch, r, g, b, a, std::move(tag));
 
-    assert_invariant(getJobQueue());
-    getJobQueue()->push([this, handler, callback, user]() {
-        scheduleCallback(handler, user, callback);
-    });
+    scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
 }
 
 void VulkanDriver::createTextureExternalImage2R(Handle<HwTexture> th, backend::SamplerType target,
@@ -1015,10 +1019,6 @@ void VulkanDriver::createTextureExternalImage2R(Handle<HwTexture> th, backend::S
     // texture into the read layout.
     texture->transitionLayout(&commands, texture->getPrimaryViewRange(), VulkanLayout::FRAG_READ);
 
-    if (imgData.external.valid() || texture->isYUVStaging()) {
-        mExternalImageManager.addExternallySampledTexture(texture, conversion);
-    }
-
     texture.inc();
     mResourceManager.associateHandle(th.getId(), std::move(tag));
 }
@@ -1057,14 +1057,14 @@ void VulkanDriver::importTextureR(Handle<HwTexture> th, intptr_t id,
 void VulkanDriver::importTextureAsyncR(Handle<HwTexture> th, intptr_t id,
         SamplerType target, uint8_t levels,
         TextureFormat format, uint8_t samples, uint32_t w, uint32_t h, uint32_t depth,
-        TextureUsage usage, CallbackHandler* handler, CallbackHandler::Callback callback,
+        TextureUsage usage, CallbackHandler* handler, AsyncCallback callback,
         void* user, utils::ImmutableCString&& tag) {
     importTextureCommon(th, id, target, levels, format, samples, w, h, depth, usage,
             std::move(tag));
     // Still fire the callback to avoid deadlocking the frontend's `CountdownCallbackHandler`. In
     // release builds where the assert is compiled out, an unfired callback would leave
-    // mCreationComplete stuck at false, causing deferred destruction to spin forever.
-    scheduleCallback(handler, user, callback);
+    // mCreationStatus stuck at CREATING, causing deferred destruction to spin forever.
+    scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
 }
 
 void VulkanDriver::destroyTexture(Handle<HwTexture> th) {
@@ -1072,10 +1072,6 @@ void VulkanDriver::destroyTexture(Handle<HwTexture> th) {
         return;
     }
     auto texture = resource_ptr<VulkanTexture>::cast(&mResourceManager, th);
-
-    // Must happen immediately on the backend thread. Removes from ExternalImageManager's tracking
-    // map. Only the dec() ref-release is deferred in the async path.
-    mExternalImageManager.removeExternallySampledTexture(texture);
 
     if (texture->asynchronous && getJobQueue()) {
         // Route the `dec()` through the queue to preserve FIFO ordering with any pending async
@@ -1090,8 +1086,8 @@ void VulkanDriver::destroyTexture(Handle<HwTexture> th) {
 
 void VulkanDriver::createProgramR(Handle<HwProgram> ph, Program&& program, utils::ImmutableCString&& tag) {
     FVK_SYSTRACE_SCOPE();
-    auto vprogram = resource_ptr<VulkanProgram>::make(&mResourceManager, ph, mPlatform->getDevice(),
-            program);
+    auto vprogram = resource_ptr<VulkanProgram>::make(&mResourceManager, ph, mContext,
+            mPlatform->getDevice(), program);
     vprogram.inc();
     mResourceManager.associateHandle(ph.getId(), std::move(tag));
 
@@ -1155,7 +1151,7 @@ void VulkanDriver::createProgramR(Handle<HwProgram> ph, Program&& program, utils
             utils::FixedCapacityVector<std::pair<uint64_t, VkSampler>> externalSamplers(
                     layouts[i]->bitmask.externalSampler.count(), { 0, externalSampler });
             vkLayouts[i] = mDescriptorSetLayoutCache.getVkLayout(
-                layouts[i]->bitmask, layouts[i]->bitmask.externalSampler, externalSamplers);
+                layouts[i]->bitmask, externalSamplers);
         }
 
         mPipelineCache.asyncPrewarmCache(
@@ -1243,7 +1239,8 @@ void VulkanDriver::createRenderTargetR(Handle<HwRenderTarget> rth,
 
     auto rt = resource_ptr<VulkanRenderTarget>::make(&mResourceManager, rth, mPlatform->getDevice(),
             mPlatform->getPhysicalDevice(), mContext, &mResourceManager, mAllocator, &mCommands,
-            width, height, samples, colorTargets, depthStencil, mStagePool, layerCount);
+            width, height, samples, colorTargets, depthStencil, mStagePool, mSmallImagePool,
+            layerCount);
     rt.inc();
 
     mResourceManager.associateHandle(rth.getId(), std::move(tag));
@@ -1519,7 +1516,7 @@ Handle<HwSwapChain> VulkanDriver::createSwapChainHeadlessS() noexcept {
 Handle<HwTimerQuery> VulkanDriver::createTimerQueryS() noexcept {
     // The handle must be constructed here, as a synchronous call to getTimerQueryValue might happen
     // before createTimerQueryR is executed.
-    auto query = mQueryManager.getNextQuery(&mResourceManager);
+    auto query = resource_ptr<VulkanTimerQuery>::construct(&mResourceManager);
     query.inc();
     return Handle<VulkanTimerQuery>(query.id());
 }
@@ -1555,6 +1552,7 @@ void VulkanDriver::destroySwapChain(Handle<HwSwapChain> sch) {
         return;
     }
     auto swapChain = resource_ptr<VulkanSwapChain>::cast(&mResourceManager, sch);
+
     if (mCurrentSwapChain == swapChain) {
         mCurrentSwapChain = {};
     }
@@ -1585,6 +1583,11 @@ void VulkanDriver::destroyStream(Handle<HwStream> sh) {
         return;
     }
     auto stream = resource_ptr<VulkanStream>::cast(&mResourceManager, sh);
+    // Commands recorded by updateStreams() before this point still hold a reference to this stream
+    // and can execute after us. Mark the stream first so those commands skip their work instead of
+    // re-populating the cache we are about to drop.
+    stream->markDestroyed();
+    mStreamedImageManager.removeStream(stream);
     stream.dec();
 }
 
@@ -1628,7 +1631,6 @@ Handle<HwStream> VulkanDriver::createStreamNative(void* nativeStream, utils::Imm
 }
 
 Handle<HwStream> VulkanDriver::createStreamAcquired(utils::ImmutableCString tag) {
-    // @TODO This is still not thread-safe. We might have to revisit this question.
     FVK_SYSTRACE_SCOPE();
     auto handle = mResourceManager.allocHandle<VulkanStream>();
     auto stream = resource_ptr<VulkanStream>::make(&mResourceManager, handle);
@@ -1670,17 +1672,23 @@ void VulkanDriver::updateStreams(CommandStream* driver) {
                 scheduleRelease(stream->takePrevious());
             }
 
-            // This executes on the backend thread (updateStreams is synchonous which means it
-            // executes on the user thread) Note: stream is captured by copy which is fine, this is
-            // a copy of a resource_ptr<VulkanStream>. We only need it find the associated stream
-            // inside the mStreamedImageManager texture bindings
-            driver->queueCommand([this, stream, s = stream.get(),
-                                         image = stream->getAcquired().image]() {
-                auto texture = s->getTexture(image);
+            // updateStreams() is synchronous, so we're on the frontend thread here, but the
+            // command we queue below executes on the backend thread. Note: stream is captured by
+            // copy, which is fine, this is a copy of a resource_ptr<VulkanStream>. It keeps the
+            // stream alive and lets us find the associated texture in mStreamedImageManager.
+            driver->queueCommand([this, stream, image = stream->getAcquired().image]() {
+                // destroyStream() is also a queued command and may have executed before us, in
+                // which case there is nothing left to bind and the cache has been purged.
+                if (stream->isDestroyed()) {
+                    return;
+                }
+                auto texture = mStreamedImageManager.getTexture(stream, image);
                 if (!texture) {
-                    auto externalImage = fvkutils::createExternalImageFromRaw(mPlatform, image, false);
+                    auto externalImage =
+                            fvkutils::createExternalImageFromRaw(mPlatform, image, false);
                     auto metadata = mPlatform->extractExternalImageMetadata(externalImage);
-                    auto imgData = mPlatform->createVkImageFromExternal(externalImage, texture->width, texture->height);
+                    auto imgData = mPlatform->createVkImageFromExternal(externalImage,
+                            metadata.width, metadata.height);
 
                     assert_invariant(imgData.internal.valid() || imgData.external.valid());
 
@@ -1715,10 +1723,8 @@ void VulkanDriver::updateStreams(CommandStream* driver) {
                             VulkanLayout::FRAG_READ);
 
                     if (imgData.external.valid()) {
-                        mExternalImageManager.addExternallySampledTexture(newTexture,
-                                conversion);
                         // Cache the AHB backed image. Acquires the image here.
-                        s->pushImage(image, newTexture);
+                        mStreamedImageManager.pushImage(stream, image, newTexture);
                     }
 
                     texture = newTexture;
@@ -1839,6 +1845,7 @@ bool VulkanDriver::isTextureSwizzleSupported() {
 
 bool VulkanDriver::isTextureFormatMipmappable(TextureFormat format) {
     switch (format) {
+        case TextureFormat::STENCIL8:
         case TextureFormat::DEPTH16:
         case TextureFormat::DEPTH24:
         case TextureFormat::DEPTH32F:
@@ -1867,7 +1874,10 @@ bool VulkanDriver::isRenderTargetFormatSupported(TextureFormat format) {
     }
     VkFormatProperties info;
     vkGetPhysicalDeviceFormatProperties(mPlatform->getPhysicalDevice(), vkformat, &info);
-    return (info.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+    VkFormatFeatureFlags const requiredFeature = isDepthFormat(format) || isStencilFormat(format)
+            ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
+            : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    return (info.optimalTilingFeatures & requiredFeature) != 0;
 }
 
 bool VulkanDriver::isFrameBufferFetchSupported() {
@@ -1944,6 +1954,11 @@ bool VulkanDriver::isWorkaroundNeeded(Workaround workaround) {
             auto const vendorId = mContext.getPhysicalDeviceVendorId();
             // early exit condition is flattened in EASU code
             return vendorId == 0x5143; // Qualcomm
+        }
+        case Workaround::POWER_VR_SHADER_WORKAROUNDS: {
+            auto const vendorId = mContext.getPhysicalDeviceVendorId();
+            // textureGather is slow on PowerVR + Vulkan (tested on Pixel11).
+            return vendorId == 0x1010; // ImgTec (PowerVR)
         }
         case Workaround::ALLOW_READ_ONLY_ANCILLARY_FEEDBACK_LOOP:
             // Supporting depth attachment as both sampler and attachment is only possible if we set
@@ -2034,6 +2049,25 @@ size_t VulkanDriver::getMaxArrayTextureLayers() {
     return mContext.getPhysicalDeviceLimits().maxImageArrayLayers;
 }
 
+size_t VulkanDriver::getMaxTextureCount(ShaderStage) {
+    return mContext.getPhysicalDeviceLimits().maxPerStageDescriptorSampledImages;
+}
+
+size_t VulkanDriver::getMaxSamplerCount(ShaderStage) {
+    return mContext.getPhysicalDeviceLimits().maxPerStageDescriptorSamplers;
+}
+
+size_t VulkanDriver::getExternalTextureCost() {
+    // A multi-planar (YCbCr) image may consume more than one descriptor; see
+    // VkSamplerYcbcrConversionImageFormatProperties::combinedImageSamplerDescriptorCount.
+    return 2;
+}
+
+size_t VulkanDriver::getExternalSamplerCost() {
+    // Combined image samplers count against both the sampled image and the sampler limits.
+    return getExternalTextureCost();
+}
+
 size_t VulkanDriver::getUniformBufferOffsetAlignment() {
     return mContext.getPhysicalDeviceLimits().minUniformBufferOffsetAlignment;
 }
@@ -2053,28 +2087,20 @@ void VulkanDriver::setVertexBufferObject(Handle<HwVertexBuffer> vbh, uint32_t in
 
 void VulkanDriver::setVertexBufferObjectAsyncR(AsyncCallId jobId, Handle<HwVertexBuffer> vbh,
         uint32_t index, Handle<HwBufferObject> boh, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
+        AsyncCallback const callback, void* user) {
     assert_invariant(getJobQueue());
 
-    // We cannot pass a resource handle into the lambda because the `cast` method has a strict
-    // precondition, which is "the handle must not have been marked as destroyed". If an app
-    // destroys a resource on the backend thread while an asynchronous update job for the same
-    // resource is still pending in the queue, the `cast` call inside the lambda will crash. So we
-    // pass a resource_ptr instead, which is ref-counted.
-    auto vb = resource_ptr<VulkanVertexBuffer>::cast(&mResourceManager, vbh);
-    auto bo = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
-
-    getJobQueue()->push([this, vb, bo, index, handler, callback, user]() mutable {
-        setVertexBufferObjectCommon(vb, index, bo);
-        scheduleCallback(handler, user, callback);
-    }, jobId);
+    // No GPU work, only buffer handles to set, which the draws read.
+    runAsyncCallNow(getJobQueue(), jobId, handler, callback, user,
+            [&] { setVertexBufferObject(vbh, index, boh); });
 }
 
 void VulkanDriver::updateIndexBufferCommon(resource_ptr<VulkanIndexBuffer> ib,
         BufferDescriptor&& p, uint32_t byteOffset) {
-    VulkanCommandBuffer& commands = mCommands.get();
-    commands.acquire(ib);
-    ib->loadFromCpu(commands, p.buffer, byteOffset, p.size);
+    // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
+    if (VulkanCommandBuffer* commands = ib->loadFromCpu(mCommands, p.buffer, byteOffset, p.size)) {
+        commands->acquire(ib);
+    }
     scheduleDestroy(std::move(p));
 }
 
@@ -2086,7 +2112,7 @@ void VulkanDriver::updateIndexBuffer(Handle<HwIndexBuffer> ibh, BufferDescriptor
 
 void VulkanDriver::updateIndexBufferAsyncR(AsyncCallId jobId, Handle<HwIndexBuffer> ibh,
         BufferDescriptor&& p, uint32_t byteOffset, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
+        AsyncCallback const callback, void* user) {
     assert_invariant(getJobQueue());
 
     // We cannot pass a resource handle into the lambda because the `cast` method has a strict
@@ -2094,20 +2120,23 @@ void VulkanDriver::updateIndexBufferAsyncR(AsyncCallId jobId, Handle<HwIndexBuff
     // destroys a resource on the backend thread while an asynchronous update job for the same
     // resource is still pending in the queue, the `cast` call inside the lambda will crash. So we
     // pass a resource_ptr instead, which is ref-counted.
-    auto ib = resource_ptr<VulkanIndexBuffer>::cast(&mResourceManager, ibh);
+    auto ib = promoteToAsync(resource_ptr<VulkanIndexBuffer>::cast(&mResourceManager, ibh));
 
-    getJobQueue()->push([this, ib, p = std::move(p), byteOffset, handler, callback,
-            user]() mutable {
-        updateIndexBufferCommon(ib, std::move(p), byteOffset);
-        scheduleCallback(handler, user, callback);
+    getJobQueue()->push([this, ib, byteOffset,
+            bufferRelease = AsyncBufferRelease(this, std::move(p)),
+            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
+        updateIndexBufferCommon(ib, bufferRelease.detach(), byteOffset);
+        completion.schedule(AsyncCallStatus::COMPLETED);
     }, jobId);
 }
 
 void VulkanDriver::updateBufferObjectCommon(resource_ptr<VulkanBufferObject> bo,
         BufferDescriptor&& bd, uint32_t byteOffset) {
-    VulkanCommandBuffer& commands = mCommands.get();
-    commands.acquire(bo);
-    bo->loadFromCpu(commands, bd.buffer, byteOffset, bd.size);
+    // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
+    if (VulkanCommandBuffer* commands =
+                    bo->loadFromCpu(mCommands, bd.buffer, byteOffset, bd.size)) {
+        commands->acquire(bo);
+    }
     scheduleDestroy(std::move(bd));
 }
 
@@ -2119,7 +2148,7 @@ void VulkanDriver::updateBufferObject(Handle<HwBufferObject> boh, BufferDescript
 
 void VulkanDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferObject> boh,
         BufferDescriptor&& bd, uint32_t byteOffset, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
+        AsyncCallback const callback, void* user) {
     assert_invariant(getJobQueue());
 
     // We cannot pass a resource handle into the lambda because the `cast` method has a strict
@@ -2127,22 +2156,25 @@ void VulkanDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferOb
     // destroys a resource on the backend thread while an asynchronous update job for the same
     // resource is still pending in the queue, the `cast` call inside the lambda will crash. So we
     // pass a resource_ptr instead, which is ref-counted.
-    auto bo = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
+    auto bo = promoteToAsync(resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh));
 
-    getJobQueue()->push([this, bo, bd = std::move(bd), byteOffset, handler, callback,
-            user]() mutable {
-        updateBufferObjectCommon(bo, std::move(bd), byteOffset);
-        scheduleCallback(handler, user, callback);
+    getJobQueue()->push([this, bo, byteOffset,
+            bufferRelease = AsyncBufferRelease(this, std::move(bd)),
+            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
+        updateBufferObjectCommon(bo, bufferRelease.detach(), byteOffset);
+        completion.schedule(AsyncCallStatus::COMPLETED);
     }, jobId);
 }
 
 void VulkanDriver::updateBufferObjectUnsynchronized(Handle<HwBufferObject> boh,
         BufferDescriptor&& bd, uint32_t byteOffset) {
-    VulkanCommandBuffer& commands = mCommands.get();
     auto bo = resource_ptr<VulkanBufferObject>::cast(&mResourceManager, boh);
-    commands.acquire(bo);
     // TODO: implement unsynchronized version
-    bo->loadFromCpu(commands, bd.buffer, byteOffset, bd.size);
+    // Only a staging copy needs a command buffer, so loadFromCpu() starts one only if needed.
+    if (VulkanCommandBuffer* commands =
+                    bo->loadFromCpu(mCommands, bd.buffer, byteOffset, bd.size)) {
+        commands->acquire(bo);
+    }
     scheduleDestroy(std::move(bd));
 }
 
@@ -2173,7 +2205,7 @@ void VulkanDriver::update3DImage(Handle<HwTexture> th, uint32_t level, uint32_t 
 void VulkanDriver::update3DImageAsyncR(AsyncCallId jobId, Handle<HwTexture> th,
         uint32_t level, uint32_t xoffset, uint32_t yoffset, uint32_t zoffset, uint32_t width,
         uint32_t height, uint32_t depth, PixelBufferDescriptor&& data, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
+        AsyncCallback const callback, void* user) {
     assert_invariant(getJobQueue());
 
     // We cannot pass a resource handle into the lambda because the `cast` method has a strict
@@ -2181,13 +2213,14 @@ void VulkanDriver::update3DImageAsyncR(AsyncCallId jobId, Handle<HwTexture> th,
     // destroys a resource on the backend thread while an asynchronous update job for the same
     // resource is still pending in the queue, the `cast` call inside the lambda will crash. So we
     // pass a resource_ptr instead, which is ref-counted.
-    auto t = resource_ptr<VulkanTexture>::cast(&mResourceManager, th);
+    auto t = promoteToAsync(resource_ptr<VulkanTexture>::cast(&mResourceManager, th));
 
     getJobQueue()->push([this, t, level, xoffset, yoffset, zoffset, width, height, depth,
-            data = std::move(data), handler, callback, user]() mutable {
+            bufferRelease = AsyncBufferRelease(this, std::move(data)),
+            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
         update3DImageCommon(t, level, xoffset, yoffset, zoffset, width, height, depth,
-                std::move(data));
-        scheduleCallback(handler, user, callback);
+                bufferRelease.detach());
+        completion.schedule(AsyncCallStatus::COMPLETED);
     }, jobId);
 }
 
@@ -2198,12 +2231,14 @@ void VulkanDriver::setupExternalImage(void* image) {
 }
 
 TimerQueryResult VulkanDriver::getTimerQueryValue(Handle<HwTimerQuery> tqh, uint64_t* elapsedTime) {
-    auto vtq = resource_ptr<VulkanTimerQuery>::cast(&mResourceManager, tqh);
-    if (!vtq->isCompleted()) {
-        return TimerQueryResult::NOT_READY;
+    if (!tqh) {
+        return TimerQueryResult::ERROR;
     }
-
+    auto vtq = resource_ptr<VulkanTimerQuery>::cast(&mResourceManager, tqh);
     auto results = mQueryManager.getResult(vtq);
+    if (results.error) {
+        return TimerQueryResult::ERROR;
+    }
     if (results.beginAvailable == 0 || results.endAvailable == 0) {
         return TimerQueryResult::NOT_READY;
     }
@@ -2238,7 +2273,7 @@ void VulkanDriver::generateMipmaps(Handle<HwTexture> th) {
     auto t = resource_ptr<VulkanTexture>::cast(&mResourceManager, th);
     assert_invariant(t);
 
-    int32_t layerCount = int32_t(t->depth);
+    uint32_t layerCount = uint32_t(t->depth);
     if (t->target == SamplerType::SAMPLER_CUBEMAP_ARRAY ||
         t->target == SamplerType::SAMPLER_CUBEMAP) {
         layerCount *= 6;
@@ -2259,15 +2294,15 @@ void VulkanDriver::generateMipmaps(Handle<HwTexture> th) {
 
         // TODO: there should be a way to do this using layerCount in vkBlitImage
         // TODO: vkBlitImage should be able to handle 3D textures too
-        for (uint8_t layer = 0; layer < layerCount; layer++) {
+        for (uint32_t layer = 0; layer < layerCount; layer++) {
             VulkanAttachment dst {
                 .level = uint8_t(level + 1),
-                .layer = layer,
+                .layer = uint8_t(layer),
             };
             dst.texture = t;
             VulkanAttachment src {
                 .level = uint8_t(level),
-                .layer = layer,
+                .layer = uint8_t(layer),
             };
             src.texture = t;
             mBlitter.blit(VK_FILTER_LINEAR, dst, dstOffsets, src, srcOffsets);
@@ -2302,10 +2337,14 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
     // first render pass. Note however that its contents are often preserved on subsequent render
     // passes, due to multiple views.
     TargetBufferFlags discardStart = params.flags.discardStart;
+    fvkmemory::resource_ptr<VulkanSwapChain> swapchain;
     if (rt->isSwapChain()) {
-        fvkmemory::resource_ptr<VulkanSwapChain> sc = mCurrentSwapChain;
-        assert_invariant(sc);
-        if (sc->isFirstRenderPass()) {
+        // There should be no subpasses for the swapchain rendertarget. This is an assumption made
+        // to keep the swapchain FBO compatible without too much bookkeeping.
+        assert_invariant(params.subpassMask == 0);
+        swapchain = mCurrentSwapChain;
+        assert_invariant(swapchain);
+        if (swapchain->isFirstRenderPass()) {
             if (!acquireNextSwapchainImage()) {
                 // We've failed to acquire the next image. Subsequent calls cannot assume the render
                 // pass exists.
@@ -2313,7 +2352,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
                 return;
             } else {
                 discardStart |= TargetBufferFlags::COLOR;
-                sc->markFirstRenderPass();
+                swapchain->markFirstRenderPass();
             }
         }
     }
@@ -2364,7 +2403,7 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
         if (depthStencil.texture->isTransientAttachment()) {
             discardEndVal |= TargetBufferFlags::DEPTH_AND_STENCIL;
         }
-        
+
         currentDepthStencilLayout = VulkanLayout::DEPTH_STENCIL_ATTACHMENT;
     }
 
@@ -2389,20 +2428,34 @@ void VulkanDriver::beginRenderPass(Handle<HwRenderTarget> rth, const RenderPassP
 
     rt->emitBarriersBeginRenderPass(*commandBuffer);
 
-    fvkmemory::resource_ptr<VulkanFramebuffer> vkfb =
-            mFramebufferCache.getFramebuffer(fbkey, &mResourceManager, rt);
-
-// Assign a label to the framebuffer for debugging purposes.
-#if FVK_ENABLED(FVK_DEBUG_DEBUG_UTILS_RENDERPASS_NAME)
-    auto const topMarker = mCommands.getTopGroupMarker();
-    if (!topMarker.empty()) {
-        uint64_t fbVk = (uint64_t) vkfb->getVkFramebuffer();
-        uint64_t renderPassVk = (uint64_t) renderPass->getVkRenderPass();
-        DebugUtils::setName(VK_OBJECT_TYPE_FRAMEBUFFER, fbVk, topMarker.c_str());
-        DebugUtils::setName(VK_OBJECT_TYPE_RENDER_PASS, renderPassVk,topMarker.c_str());
+    fvkmemory::resource_ptr<VulkanFramebuffer> vkfb;
+    if (swapchain) {
+        // Swapchain framebuffers are owned by the swapchain so that they are never evicted. One is
+        // reused for every render pass on a given image since those render passes are compatible.
+        vkfb = swapchain->getCurrentFramebuffer();
+        if (!vkfb) {
+            // Cached framebuffers retain the render target to keep their VkImageView cache keys
+            // valid. Swapchain framebuffers are uncached and cleared when attachments change, so
+            // they do not need a render target reference.
+            vkfb = mFramebufferCache.createFramebuffer(fbkey, &mResourceManager, {});
+            swapchain->setCurrentFramebuffer(vkfb);
+        }
+    } else {
+        vkfb = mFramebufferCache.getFramebuffer(fbkey, &mResourceManager, rt);
     }
 
-#endif
+    // Assign a label to the framebuffer for debugging purposes.
+
+    if (UTILS_UNLIKELY(mContext.isDebugUtilsNamesEnabled())) {
+        auto const topMarker = mCommands.getTopGroupMarker();
+        if (!topMarker.empty()) {
+            uint64_t fbVk = (uint64_t) vkfb->getVkFramebuffer();
+            uint64_t renderPassVk = (uint64_t) renderPass->getVkRenderPass();
+            mContext.getDebugUtils().setName(VK_OBJECT_TYPE_FRAMEBUFFER, fbVk, topMarker.c_str());
+            mContext.getDebugUtils().setName(VK_OBJECT_TYPE_RENDER_PASS, renderPassVk,
+                    topMarker.c_str());
+        }
+    }
 
     // The current command buffer now has references to the render target and its attachments.
     commandBuffer->acquire(rt);
@@ -2516,6 +2569,8 @@ void VulkanDriver::endRenderPass(int) {
     mCurrentRenderPass.renderTarget = {};
     mCurrentRenderPass.renderPass = {};
     mCurrentRenderPass.commandBuffer = nullptr;
+
+    mPipelineCache.resetBoundDynamicState();
 }
 
 void VulkanDriver::nextSubpass(int) {
@@ -2619,24 +2674,18 @@ void VulkanDriver::setPushConstant(backend::ShaderStage stage, uint8_t index,
 }
 
 void VulkanDriver::insertEventMarker(char const* string) {
-#if FVK_ENABLED(FVK_DEBUG_GROUP_MARKERS)
     mCommands.insertEventMarker(string, strlen(string));
-#endif
 }
 
 void VulkanDriver::pushGroupMarker(char const* string) {
     // Turns out all the markers are 0-terminated, so we can just pass it without len.
-#if FVK_ENABLED(FVK_DEBUG_GROUP_MARKERS)
     mCommands.pushGroupMarker(string);
-#endif
     FVK_ALWAYS_ON_SYSTRACE_CONTEXT();
     FVK_ALWAYS_ON_SYSTRACE_START(string);
 }
 
 void VulkanDriver::popGroupMarker(int) {
-#if FVK_ENABLED(FVK_DEBUG_GROUP_MARKERS)
     mCommands.popGroupMarker();
-#endif
     FVK_ALWAYS_ON_SYSTRACE_CONTEXT();
     FVK_ALWAYS_ON_SYSTRACE_END();
 }
@@ -2649,13 +2698,7 @@ void VulkanDriver::readPixels(Handle<HwRenderTarget> src, uint32_t x, uint32_t y
         uint32_t height, PixelBufferDescriptor&& pbd) {
     auto srcTarget = resource_ptr<VulkanRenderTarget>::cast(&mResourceManager, src);
     endCommandRecording();
-    mReadPixels.run(
-            srcTarget, x, y, width, height, mPlatform->getGraphicsQueueFamilyIndex(),
-            std::move(pbd),
-            [&context = mContext](uint32_t types, VkFlags reqs) {
-                return context.selectMemoryType(types, reqs);
-            },
-            [this](PixelBufferDescriptor&& pbd) { scheduleDestroy(std::move(pbd)); });
+    mReadPixels.run(srcTarget, x, y, width, height, std::move(pbd));
 }
 
 void VulkanDriver::readTexture(Handle<HwTexture> src, uint8_t level, uint16_t layer, uint32_t x,
@@ -2666,13 +2709,7 @@ void VulkanDriver::readTexture(Handle<HwTexture> src, uint8_t level, uint16_t la
     assert_invariant(srcTexture->target != SamplerType::SAMPLER_3D);
 
     endCommandRecording();
-    mReadPixels.run(
-            srcTexture, level, layer, x, y, width, height, mPlatform->getGraphicsQueueFamilyIndex(),
-            std::move(pbd),
-            [&context = mContext](uint32_t types, VkFlags reqs) {
-                return context.selectMemoryType(types, reqs);
-            },
-            [this](PixelBufferDescriptor&& pbd) { scheduleDestroy(std::move(pbd)); });
+    mReadPixels.run(srcTexture, level, layer, x, y, width, height, std::move(pbd));
 }
 
 void VulkanDriver::readBufferSubData(backend::BufferObjectHandle boh,
@@ -2837,7 +2874,8 @@ void VulkanDriver::bindPipeline(PipelineState const& pipelineState) {
                 return resource_ptr<VulkanDescriptorSetLayout>::cast(&mResourceManager, handle);
             });
 
-    constexpr uint8_t descriptorSetMaskTable[4] = {0x1, 0x3, 0x7, 0xF};
+    constexpr uint8_t descriptorSetMaskTable[5] = {0x0, 0x1, 0x3, 0x7, 0xF};
+    static_assert(MAX_DESCRIPTOR_SET_COUNT + 1 == sizeof(descriptorSetMaskTable));
     fvkutils::DescriptorSetMask const descriptorSetMask =
             fvkutils::DescriptorSetMask(descriptorSetMaskTable[layoutCount]);
 
@@ -2851,7 +2889,6 @@ void VulkanDriver::bindPipeline(PipelineState const& pipelineState) {
         if (std::any_of(layoutHandles.begin(), layoutHandles.end(), haveExternalSamplers)) {
             BindInDrawBundle bundle = {
                 .pipelineState = pipelineState,
-                .dsLayoutHandles = layoutHandles,
                 .descriptorSetMask = descriptorSetMask,
             };
             mPipelineState.bindInDraw = { true, bundle };
@@ -2961,6 +2998,15 @@ void VulkanDriver::bindRenderPrimitive(Handle<HwRenderPrimitive> rph) {
     VkCommandBuffer cmdbuffer = commands->buffer();
     commands->acquire(prim);
 
+    // Record that this command buffer reads the vertex and index buffers. This keeps their memory
+    // alive while the command buffer is in flight, and tells loadFromCpu() not to memcpy into them
+    // (and to issue a barrier) until the command buffer is done.
+    auto const& ageCounter = mCommands.getAgeCounter();
+    prim->vertexBuffer->referencedBy(*commands, ageCounter);
+    if (prim->indexBuffer) {
+        prim->indexBuffer->referencedBy(*commands, ageCounter);
+    }
+
     // This *must* match the VulkanVertexBufferInfo that was bound in bindPipeline(). But we want
     // to allow to call this before bindPipeline(), so the validation can only happen in draw()
     auto vbi = prim->vertexBuffer->vbi;
@@ -3027,15 +3073,16 @@ void VulkanDriver::prepareDraw() {
         // the external samplers.
         //
         // The final layouts of the descriptor sets are regenerated as needed at `bindDescriptorSet`.
-        VulkanDescriptorSetCache::DescriptorSetArray const& boundSets = mDescriptorSetCache.getBoundSets();
+        VulkanDescriptorSetCache::DescriptorSetArray const& stashedSets =
+                mDescriptorSetCache.getStashedSets();
         VulkanDescriptorSetLayout::DescriptorSetLayoutArray vklayouts;
-        for (size_t i = 0; i < boundSets.size(); i++) {
-            if (!boundSets[i]) {
+        for (size_t i = 0; i < stashedSets.size(); i++) {
+            if (!stashedSets[i]) {
                 vklayouts[i] = VK_NULL_HANDLE;
                 continue;
             }
 
-            vklayouts[i] = boundSets[i]->boundLayout;
+            vklayouts[i] = stashedSets[i]->boundLayout;
         }
         auto program =
                 resource_ptr<VulkanProgram>::cast(&mResourceManager, bundle.pipelineState.program);
@@ -3050,7 +3097,8 @@ void VulkanDriver::prepareDraw() {
         }
         mPipelineState.bindInDraw.first = false;
     }
-    mDescriptorSetCache.commit(mCurrentRenderPass.commandBuffer, mPipelineState.pipelineLayout,
+    VulkanCommandBuffer* commands = mCurrentRenderPass.commandBuffer;
+    mDescriptorSetCache.commit(commands, mPipelineState.pipelineLayout,
             mPipelineState.descriptorSetMask);
 }
 
@@ -3132,23 +3180,30 @@ void VulkanDriver::scissor(Viewport scissorBox) {
 }
 
 void VulkanDriver::beginTimerQuery(Handle<HwTimerQuery> tqh) {
+    if (!tqh) {
+        return;
+    }
     auto vtq = resource_ptr<VulkanTimerQuery>::cast(&mResourceManager, tqh);
     mQueryManager.beginQuery(&(mCommands.get()), vtq);
 }
 
 void VulkanDriver::endTimerQuery(Handle<HwTimerQuery> tqh) {
+    if (!tqh) {
+        return;
+    }
     auto vtq = resource_ptr<VulkanTimerQuery>::cast(&mResourceManager, tqh);
     mQueryManager.endQuery(&(mCommands.get()), vtq);
 }
 
 void VulkanDriver::queueCommandAsyncR(AsyncCallId jobId, utils::Invocable<void()>&& command,
-        CallbackHandler* handler, CallbackHandler::Callback const callback, void* user) {
+        CallbackHandler* handler, AsyncCallback const callback, void* user) {
     assert_invariant(getJobQueue());
-    getJobQueue()->push([this, command = std::move(command), handler, callback, user]() mutable {
+    getJobQueue()->push([command = std::move(command),
+            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
         if (command) {
             command();
         }
-        scheduleCallback(handler, user, callback);
+        completion.schedule(AsyncCallStatus::COMPLETED);
     }, jobId);
 }
 
@@ -3187,6 +3242,10 @@ void VulkanDriver::resetState(int) {
 
 void VulkanDriver::endCommandRecording() {
     mCommands.flush();
+    invalidateBoundState();
+}
+
+void VulkanDriver::invalidateBoundState() {
     mPipelineCache.resetBoundPipeline();
     mDescriptorSetCache.resetCachedState();
 }
@@ -3202,8 +3261,14 @@ bool VulkanDriver::acquireNextSwapchainImage() {
     }
 
     auto const [acquired, backingChanged] = mCurrentSwapChain->acquire();
+    // Note that the swapchain releases its own framebuffers when its backing images change, so
+    // the FBO cache does not need to be reset here.
     if (backingChanged) {
-        mFramebufferCache.resetFramebuffers();
+        if (mPlatform->getCustomization().flushAndWaitOnWindowResize) {
+            // In this scenario the command buffer was flushed, so we need
+            // to set again the pipeline state and descriptor set state.
+            invalidateBoundState();
+        }
     }
     // Note that ordering this after the above lines is necessary since we set the swapchain image
     // to the render target in bindSwapChain().

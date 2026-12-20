@@ -18,25 +18,34 @@
 
 #include "Froxelizer.h"
 #include "LocalProgramCache.h"
+#include "MaterialCache.h"
 #include "MaterialParser.h"
+#include "ProgramSlotMap.h"
 
 #include "details/Engine.h"
+#include "details/Material.h"
 
 #include "ds/ColorPassDescriptorSet.h"
 
+#include <private/filament/DescriptorSets.h>
 #include <private/filament/EngineEnums.h>
 #include <private/filament/PushConstantInfo.h>
 
 #include <filament/MaterialEnums.h>
 
-#include <utils/Hash.h>
+#include <filaflat/ChunkContainer.h>
+
+#include <backend/DriverEnums.h>
+
 #include <utils/Logger.h>
 #include <utils/Panic.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <iterator>
 #include <memory>
 #include <utility>
@@ -46,158 +55,11 @@ namespace filament {
 using namespace backend;
 using namespace utils;
 
-namespace {
-
-template<bool useCache>
-void acquireProgramsImpl(FEngine& engine, Slice<Handle<HwProgram>> programCache,
-        MaterialDefinition const& definition, MaterialParser const& parser,
-        Slice<const Program::SpecializationConstant> specializationConstants,
-        bool isDefaultMaterial) {
-    MaterialCache::ProgramCache& globalProgramCache = engine.getMaterialCache().getProgramCache();
-    ShaderModel const shaderModel = engine.getShaderModel();
-    bool const isStereoSupported = engine.getDriverApi().isStereoSupported();
-
-    ProgramSpecialization specialization = {
-        .materialCrc32 = definition.getMaterialParser().getCrc32(),
-        .specializationConstants = specializationConstants,
-    };
-
-    // We acquire an entry for all variants in the program cache, but we don't compile them.
-    // Programs that are acquired but aren't compiled simply hold onto an empty entry in the program
-    // cache which is initialized later.
-    if constexpr (useCache) {
-        for (auto variant: definition.getVariants()) {
-            specialization.variant = variant;
-            for (auto specKey: DynamicSpecConstKey::getAllPossibleKeys()) {
-                specKey = DynamicSpecConstKey::filterProgramSpecKey(variant, specKey,
-                        definition.materialDomain, definition.isVariantLit);
-                if (UTILS_LIKELY(definition.isValidProgram(variant, specKey, shaderModel,
-                            isStereoSupported))) {
-                    specialization.specKey = specKey;
-                    Handle<HwProgram> const* program = globalProgramCache.acquire(specialization);
-                    if (program) {
-                        LocalProgramCache::CacheKey mappedKey =
-                                LocalProgramCache::mapCacheEntryKey(variant, specKey);
-                        programCache[mappedKey] = *program;
-                    }
-                }
-            }
-        }
-    }
-
-    if (UTILS_UNLIKELY(isDefaultMaterial && !engine.getDriverApi().isWorkaroundNeeded(
-                Workaround::DISABLE_DEPTH_PRECACHE_FOR_DEFAULT_MATERIAL))) {
-        // Precache depth programs.
-        for (auto variant: definition.getDepthVariants()) {
-            DynamicSpecConstKey const specKey{0};
-            if (UTILS_LIKELY(definition.isValidProgram(variant, specKey, shaderModel,
-                        isStereoSupported))) {
-                specialization.variant = variant;
-                specialization.specKey = specKey;
-                LocalProgramCache::CacheKey mappedKey =
-                        LocalProgramCache::mapCacheEntryKey(variant, specKey);
-                if constexpr (useCache) {
-                    Handle<HwProgram> const* program = globalProgramCache.acquire(specialization,
-                            [&engine, &definition, &parser, &specialization]() {
-                                return definition.compileProgram(engine, parser, specialization,
-                                        CompilerPriorityQueue::HIGH);
-                            });
-                    if (program) {
-                        programCache[mappedKey] = *program;
-                    }
-                } else {
-                    programCache[mappedKey] = definition.compileProgram(engine, parser,
-                            specialization, CompilerPriorityQueue::HIGH);
-                }
-            }
-        }
-    } else if constexpr (useCache) {
-        // Don't precache depth programs, but acquire them.
-        for (auto variant: definition.getDepthVariants()) {
-            DynamicSpecConstKey const specKey{ 0 };
-            if (UTILS_LIKELY(definition.isValidProgram(variant, specKey, shaderModel,
-                        isStereoSupported))) {
-                specialization.variant = variant;
-                specialization.specKey = specKey;
-                Handle<HwProgram> const* program = globalProgramCache.acquire(specialization);
-                if (program) {
-                    LocalProgramCache::CacheKey mappedKey =
-                            LocalProgramCache::mapCacheEntryKey(variant, specKey);
-                    programCache[mappedKey] = *program;
-                }
-            }
-        }
-    }
-}
-
-template<bool useCache>
-void releaseProgramsImpl(FEngine& engine, Slice<Handle<HwProgram>> programCache,
-        MaterialDefinition const& definition,
-        Slice<const Program::SpecializationConstant> specializationConstants,
-        bool isDefaultMaterial) {
-    MaterialCache::ProgramCache& globalProgramCache = engine.getMaterialCache().getProgramCache();
-    ShaderModel const shaderModel = engine.getShaderModel();
-    bool const isStereoSupported = engine.getDriverApi().isStereoSupported();
-
-    ProgramSpecialization specialization = {
-        .materialCrc32 = definition.getMaterialParser().getCrc32(),
-        .specializationConstants = specializationConstants,
-    };
-
-    for (auto variant: definition.getVariants()) {
-        for (auto specKey: DynamicSpecConstKey::getAllPossibleKeys()) {
-            specKey = DynamicSpecConstKey::filterProgramSpecKey(variant, specKey,
-                    definition.materialDomain, definition.isVariantLit);
-            if (UTILS_LIKELY(definition.isValidProgram(variant, specKey, shaderModel,
-                        isStereoSupported))) {
-                LocalProgramCache::CacheKey mappedKey =
-                        LocalProgramCache::mapCacheEntryKey(variant, specKey);
-                Handle<HwProgram>& program = programCache[mappedKey];
-                if constexpr (useCache) {
-                    specialization.variant = variant;
-                    specialization.specKey = specKey;
-                    globalProgramCache.release(specialization, [&engine](Handle<HwProgram> p) {
-                        engine.getDriverApi().destroyProgram(p);
-                    });
-                } else if (program) {
-                    engine.getDriverApi().destroyProgram(program);
-                }
-                program.clear();
-            }
-        }
-    }
-
-    // Only destroy the "shared variants" if this is the default material (i.e. the programs in
-    // question that are shared) or if this material has custom depth shaders.
-    const bool destroySharedVariants = isDefaultMaterial || definition.hasCustomDepthShader;
-
-    for (auto variant: definition.getDepthVariants()) {
-        DynamicSpecConstKey const specKey{ 0 };
-        if (UTILS_LIKELY(
-                    definition.isValidProgram(variant, specKey, shaderModel, isStereoSupported))) {
-            LocalProgramCache::CacheKey mappedKey =
-                    LocalProgramCache::mapCacheEntryKey(variant, specKey);
-            Handle<HwProgram>& program = programCache[mappedKey];
-            if constexpr (useCache) {
-                specialization.variant = variant;
-                specialization.specKey = specKey;
-                globalProgramCache.release(specialization, [&engine](Handle<HwProgram> p) {
-                    engine.getDriverApi().destroyProgram(p);
-                });
-            } else if (destroySharedVariants && program) {
-                engine.getDriverApi().destroyProgram(program);
-            }
-            program.clear();
-        }
-    }
-}
-
-} // namespace
-
 std::unique_ptr<MaterialParser> MaterialDefinition::createParser(Backend const backend,
-        FixedCapacityVector<ShaderLanguage> languages, const void* data, size_t size) {
+        FixedCapacityVector<ShaderLanguage> languages, const void* data, size_t size,
+        bool const copyPayload) {
     // unique_ptr so we don't leak MaterialParser on failures below
-    auto materialParser = std::make_unique<MaterialParser>(languages, data, size);
+    auto materialParser = std::make_unique<MaterialParser>(languages, data, size, copyPayload);
 
     MaterialParser::ParseResult const materialResult = materialParser->parse();
 
@@ -238,6 +100,21 @@ std::unique_ptr<MaterialParser> MaterialDefinition::createParser(Backend const b
 
 std::unique_ptr<MaterialDefinition> MaterialDefinition::create(FEngine& engine,
         std::unique_ptr<MaterialParser> parser) {
+    MaterialDomain materialDomain{};
+    if (!parser->getMaterialDomain(&materialDomain)) {
+        LOG(ERROR) << "Material package is missing its material domain.";
+        return nullptr;
+    }
+    switch (materialDomain) {
+        case MaterialDomain::SURFACE:
+        case MaterialDomain::POST_PROCESS:
+        case MaterialDomain::COMPUTE:
+            break;
+        default:
+            LOG(ERROR) << "Invalid material domain: " << static_cast<uint32_t>(materialDomain);
+            return nullptr;
+    }
+
     // Try checking CRC32 value for the package and skip if it's unavailable.
     if (downcast(engine).features.material.check_crc32_after_loading) {
         uint32_t parsedCrc32 = 0;
@@ -253,6 +130,84 @@ std::unique_ptr<MaterialDefinition> MaterialDefinition::create(FEngine& engine,
                        << ", crc32_parsed=" << parsedCrc32;
             return nullptr;
         }
+    }
+
+    // processDescriptorSets() only asserts on these, which is compiled out in release builds.
+    MaterialParser::DescriptorSetLayoutContainer descriptorSetLayout;
+    if (!parser->getDescriptorSetLayout(&descriptorSetLayout)) {
+        CString name;
+        parser->getName(&name);
+        LOG(ERROR) << "The material '" << name.c_str_safe()
+                   << "' has an invalid descriptor set layout.";
+        return nullptr;
+    }
+
+    MaterialParser::DescriptorBindingsContainer descriptorBindings;
+    if (!parser->getDescriptorBindings(&descriptorBindings)) {
+        CString name;
+        parser->getName(&name);
+        LOG(ERROR) << "The material '" << name.c_str_safe()
+                   << "' has invalid descriptor bindings.";
+        return nullptr;
+    }
+
+    SamplerInterfaceBlock samplerInterfaceBlock;
+    if (!parser->getSIB(&samplerInterfaceBlock)) {
+        CString name;
+        parser->getName(&name);
+        LOG(ERROR) << "The material '" << name.c_str_safe()
+                   << "' has an invalid sampler interface block.";
+        return nullptr;
+    }
+
+    // ChunkDescriptorBindingsInfo and ChunkDescriptorSetLayoutInfo are independent chunks.
+    // Every binding declared for the program's per-material set must exist in the layout with
+    // the same type.
+    auto const& layoutDescriptors = descriptorSetLayout.descriptors;
+    for (auto const& binding : descriptorBindings[+DescriptorSetBindingPoints::PER_MATERIAL]) {
+        bool const found = std::any_of(layoutDescriptors.begin(), layoutDescriptors.end(),
+                [&binding](DescriptorSetLayoutDescriptor const& d) {
+                    return d.binding == binding.binding && d.type == binding.type;
+                });
+        if (!found) {
+            CString name;
+            parser->getName(&name);
+            LOG(ERROR) << "The material '" << name.c_str_safe()
+                       << "' has a descriptor binding (" << +binding.binding
+                       << ") that does not match its descriptor set layout.";
+            return nullptr;
+        }
+    }
+
+    // MaterialSib and MaterialDescriptorSetLayoutInfo are independent chunks, so cross-check them.
+    for (auto const& sampler : samplerInterfaceBlock.getSamplerInfoList()) {
+        DescriptorType const expectedType =
+                descriptor_sets::getDescriptorType(sampler.type, sampler.format);
+        bool const found = std::any_of(layoutDescriptors.begin(), layoutDescriptors.end(),
+                [&sampler, expectedType](DescriptorSetLayoutDescriptor const& d) {
+                    return d.binding == sampler.binding && d.type == expectedType;
+                });
+        if (!found) {
+            CString name;
+            parser->getName(&name);
+            LOG(ERROR) << "The material '" << name.c_str_safe()
+                       << "' has a sampler binding (" << +sampler.binding
+                       << ") that does not match its descriptor set layout.";
+            return nullptr;
+        }
+    }
+
+    // processBlendingMode() copies these into RasterState, which the backends trust.
+    BlendingMode blendingMode = BlendingMode::OPAQUE;
+    parser->getBlendingMode(&blendingMode);
+    std::array<BlendFunction, 4> customBlendFunctions{};
+    if (blendingMode == BlendingMode::CUSTOM &&
+            !parser->getCustomBlendFunction(&customBlendFunctions)) {
+        CString name;
+        parser->getName(&name);
+        LOG(ERROR) << "The material '" << name.c_str_safe()
+                   << "' has an invalid custom blend function.";
+        return nullptr;
     }
 
     uint32_t v = 0;
@@ -274,9 +229,7 @@ std::unique_ptr<MaterialDefinition> MaterialDefinition::create(FEngine& engine,
 
     // Print a warning if the material's stereo type doesn't align with the engine's
     // setting.
-    MaterialDomain materialDomain;
     UserVariantFilterMask variantFilterMask;
-    parser->getMaterialDomain(&materialDomain);
     parser->getMaterialVariantFilterMask(&variantFilterMask);
     bool const hasStereoVariants =
             !(variantFilterMask & UserVariantFilterMask(UserVariantFilterBit::STE));
@@ -298,7 +251,102 @@ std::unique_ptr<MaterialDefinition> MaterialDefinition::create(FEngine& engine,
         }
     }
 
-    return std::make_unique<MaterialDefinition>(engine, std::move(parser));
+    auto definition = std::make_unique<MaterialDefinition>(engine, std::move(parser));
+    if (engine.features.material.check_device_sampler_limits &&
+            !definition->checkSamplerLimits(engine)) {
+        definition->terminate(engine);
+        return nullptr;
+    }
+    return definition;
+}
+
+bool MaterialDefinition::checkSamplerLimits(FEngine& engine) const noexcept {
+    // Feature level 0 materials have never been validated. On ES2, samplers that a shader doesn't
+    // reference don't consume texture units, so counting the whole layout would reject materials
+    // that work in practice on devices with only 8 units (or no vertex texture units at all).
+    if (featureLevel == FeatureLevel::FEATURE_LEVEL_0) {
+        return true;
+    }
+
+    DriverApi& driver = engine.getDriverApi();
+
+    // A sampler descriptor consumes one texture and one sampler, except for external samplers
+    // whose cost depends on the backend (e.g. 4 textures and 1 sampler on WebGPU).
+    struct Usage {
+        size_t textures = 0;
+        size_t samplers = 0;
+    };
+    size_t const externalTextureCost = driver.getExternalTextureCost();
+    size_t const externalSamplerCost = driver.getExternalSamplerCost();
+
+    auto const countUsage = [externalTextureCost, externalSamplerCost](
+            backend::DescriptorSetLayout const& layout, ShaderStage const stage) {
+        Usage usage;
+        for (auto const& descriptor : layout.descriptors) {
+            if (!DescriptorSetLayoutDescriptor::isSampler(descriptor.type) ||
+                    !hasShaderType(descriptor.stageFlags, stage)) {
+                continue;
+            }
+            bool const isExternal = descriptor.type == DescriptorType::SAMPLER_EXTERNAL;
+            // count is unset (0) for non-array descriptors.
+            size_t const count = std::max<size_t>(descriptor.count, 1);
+            usage.textures += count * (isExternal ? externalTextureCost : 1);
+            usage.samplers += count * (isExternal ? externalSamplerCost : 1);
+        }
+        return usage;
+    };
+
+    // Filament itself doesn't support more than the per-stage maximum of the highest feature
+    // level. This also keeps the total within MAX_SAMPLER_COUNT, which sizes some backend tables
+    // (e.g. the GL texture units).
+    constexpr auto caps = FEATURE_LEVEL_CAPS[+FeatureLevel::FEATURE_LEVEL_3];
+    static_assert(caps.MAX_VERTEX_SAMPLER_COUNT + caps.MAX_FRAGMENT_SAMPLER_COUNT <=
+            MAX_SAMPLER_COUNT);
+
+    for (ShaderStage const stage : { ShaderStage::VERTEX, ShaderStage::FRAGMENT }) {
+        bool const isVertex = stage == ShaderStage::VERTEX;
+        size_t const filamentMax =
+                isVertex ? caps.MAX_VERTEX_SAMPLER_COUNT : caps.MAX_FRAGMENT_SAMPLER_COUNT;
+
+        // Every program uses the PER_RENDERABLE layout (morphing and skinning samplers) and a
+        // PER_VIEW layout. For the latter, the color pass uses the largest one; its PCF and VSM
+        // versions only differ by the type of the shadow map sampler, so either can be used here.
+        Usage const perViewUsage = countUsage(perViewDescriptorSetLayoutPcfDescription, stage);
+        Usage const perRenderableUsage =
+                countUsage(descriptor_sets::getPerRenderableLayout(), stage);
+        Usage const engineUsage = {
+            .textures = perViewUsage.textures + perRenderableUsage.textures,
+            .samplers = perViewUsage.samplers + perRenderableUsage.samplers,
+        };
+        Usage const materialUsage = countUsage(descriptorSetLayoutDescription, stage);
+
+        auto const fits = [&](char const* resource, size_t const engineCount,
+                size_t const materialCount, size_t const deviceMax, size_t const externalCost) {
+            size_t const maxCount = std::min(deviceMax, filamentMax);
+            if (UTILS_LIKELY(engineCount + materialCount <= maxCount)) {
+                return true;
+            }
+            LOG(ERROR) << "The material '" << name.c_str_safe() << "' needs " << materialCount
+                       << (isVertex ? " vertex " : " fragment ") << resource << "s, but only "
+                       << (maxCount > engineCount ? maxCount - engineCount : 0)
+                       << " are available on this device (" << engineCount << " of " << maxCount
+                       << " are used by Filament, and each external sampler uses "
+                       << externalCost << " " << resource << "s).";
+            return false;
+        };
+
+        if (UTILS_UNLIKELY(
+                !fits("texture", engineUsage.textures, materialUsage.textures,
+                        driver.getMaxTextureCount(stage), externalTextureCost) ||
+                !fits("sampler", engineUsage.samplers, materialUsage.samplers,
+                        driver.getMaxSamplerCount(stage), externalSamplerCost))) {
+            for (auto const& sampler : samplerInterfaceBlock.getSamplerInfoList()) {
+                LOG(ERROR) << "\"" << sampler.name.c_str() << "\" " << to_string(sampler.type);
+            }
+            return false;
+        }
+    }
+    return true;
 }
 
 void MaterialDefinition::terminate(FEngine& engine) {
@@ -310,13 +358,53 @@ void MaterialDefinition::terminate(FEngine& engine) {
 
 MaterialDefinition::MaterialDefinition(FEngine& engine,
         std::unique_ptr<MaterialParser> materialParser)
-        : mMaterialParser(std::move(materialParser)) {
+        : uniqueId(engine.getMaterialCache().allocateDefinitionId()),
+          mMaterialParser(std::move(materialParser)) {
 
     processMain();
     processBlendingMode();
     processSpecializationConstants(engine);
     processPushConstants();
     processDescriptorSets(engine);
+
+    hasShadowSampler2DVariant = hasSurfaceVariants() &&
+            mMaterialParser->hasShader(engine.getShaderModel(),
+                    Variant{ Variant::S2D }, ShaderStage::FRAGMENT);
+
+    updateProgramKeyMasks();
+}
+
+void MaterialDefinition::updateProgramKeyMasks() noexcept {
+    using Key = DynamicSpecConstKey;
+    bool const isSurface = hasSurfaceVariants();
+    bool const isLit = isSurface && isVariantLit;
+
+    Key::type_t specKey = 0;
+    if (isSurface && isFogSupported()) {
+        specKey |= Key::FOG;
+    }
+    if (isLit) {
+        specKey |= Key::DYNAMIC_LIGHTING | Key::DIRECTIONAL_LIGHTING |
+                   Key::EXTRA_DIRECTIONAL_LIGHTS;
+    }
+    Key::type_t const shadowReceiver =
+            isLit && isShadowReceiverSupported() ? Key::SHADOW_RECEIVER : Key::type_t(0);
+
+    // SRE is a spec constant, and unlit materials have no lighting variants.
+    Variant::type_t const variant =
+            isVariantLit ? Variant::type_t(~Variant::SRE) : Variant::UNLIT_MASK;
+
+    // Depth and SSR variants keep their variant and take no dynamic spec constants.
+    programKeyMasks[0] = { Variant::type_t(~0u), 0 };
+    programKeyMasks[1] = { variant, Key::type_t(specKey | shadowReceiver) };
+    programKeyMasks[2] = programKeyMasks[1];
+    if (!isShadowSampler2DSupported()) {
+        // Fall back to the regular program without shadows (ESSL 1.0).
+        programKeyMasks[2] = { Variant::type_t(variant & ~Variant::S2D), specKey };
+    } else if (!isVsmSupported()) {
+        // S2D programs compiled with variantFilter: [vsm] have no shadowing code.
+        programKeyMasks[2].specKey = specKey;
+    }
 }
 
 void MaterialDefinition::processMain() {
@@ -341,9 +429,6 @@ void MaterialDefinition::processMain() {
     }();
 
     UTILS_UNUSED_IN_RELEASE bool success;
-
-    success = mMaterialParser->getCacheId(&cacheId);
-    assert_invariant(success);
 
     success = mMaterialParser->getSIB(&samplerInterfaceBlock);
     assert_invariant(success);
@@ -377,12 +462,22 @@ void MaterialDefinition::processMain() {
     mMaterialParser->getTransparencyMode(&transparencyMode);
     mMaterialParser->getDoubleSided(&doubleSided);
     mMaterialParser->getCullingMode(&cullingMode);
+    mMaterialParser->getInstanced(&instanced);
 
     if (shading == Shading::UNLIT) {
         mMaterialParser->hasShadowMultiplier(&hasShadowMultiplier);
     }
 
     isVariantLit = shading != Shading::UNLIT || hasShadowMultiplier;
+
+    if (UTILS_UNLIKELY(materialDomain == MaterialDomain::COMPUTE)) {
+        // TODO: implement MaterialDomain::COMPUTE
+        Variant const computeVariants[] = { Variant{ 0 } };
+        mProgramSlotMap = ProgramSlotMap({ computeVariants, 1 }, {}, materialDomain, false);
+    } else {
+        mProgramSlotMap = ProgramSlotMap(getVariants(), getDepthVariants(), materialDomain,
+                isVariantLit);
+    }
 
     // color write
     bool colorWrite = false;
@@ -416,13 +511,18 @@ void MaterialDefinition::processMain() {
     bool const isLit = isVariantLit || hasShadowMultiplier;
     bool const isSSR = reflectionMode == ReflectionMode::SCREEN_SPACE ||
             refractionMode == RefractionMode::SCREEN_SPACE;
-    bool const hasFog = !(variantFilterMask & UserVariantFilterMask(UserVariantFilterBit::FOG));
+    bool const hasFog = isFogSupported();
 
     perViewLayoutIndex = ColorPassDescriptorSet::getIndex(isLit, isSSR, hasFog);
 
-    mMaterialParser->getSourceShader(&source);
-
     processParameterNames();
+}
+
+utils::CString const& MaterialDefinition::getSource() const noexcept {
+    std::call_once(mSourceOnce, [this] {
+        mMaterialParser->getSourceShader(&mSource);
+    });
+    return mSource;
 }
 
 void MaterialDefinition::processParameterNames() {
@@ -450,7 +550,10 @@ void MaterialDefinition::processBlendingMode() {
     }
 
     if (blendingMode == BlendingMode::CUSTOM) {
-        mMaterialParser->getCustomBlendFunction(&customBlendFunctions);
+        // create() rejects materials where this fails.
+        UTILS_UNUSED_IN_RELEASE bool const success =
+                mMaterialParser->getCustomBlendFunction(&customBlendFunctions);
+        assert_invariant(success);
     }
 
     // blending mode
@@ -581,6 +684,20 @@ void MaterialDefinition::processSpecializationConstants(FEngine& engine) {
                             +DynamicSpecializationConstants::RUNTIME_CONFIG_HAS_DYNAMIC_LIGHTING] =
             isVariantLit || hasShadowMultiplier;
 
+    specializationConstants[CONFIG_MAX_RESERVED_SPEC_CONSTANTS +
+            +DynamicSpecializationConstants::RUNTIME_CONFIG_HAS_EXTRA_DIRECTIONAL_LIGHTS] = false;
+
+    specializationConstants
+            [CONFIG_MAX_RESERVED_SPEC_CONSTANTS +
+                    +DynamicSpecializationConstants::RUNTIME_CONFIG_HAS_DIRECTIONAL_LIGHTING] =
+                    isVariantLit;
+
+    specializationConstants[CONFIG_MAX_RESERVED_SPEC_CONSTANTS +
+            +DynamicSpecializationConstants::RUNTIME_CONFIG_HAS_FOG] = false;
+
+    specializationConstants[CONFIG_MAX_RESERVED_SPEC_CONSTANTS +
+            +DynamicSpecializationConstants::RUNTIME_CONFIG_HAS_SHADOWING] = false;
+
     // Initialize the rest of the reserved constants with a dummy value.
     for (size_t i = CONFIG_NEXT_RESERVED_SPEC_CONSTANT; i < CONFIG_MAX_RESERVED_SPEC_CONSTANTS;
             i++) {
@@ -659,8 +776,10 @@ void MaterialDefinition::processDescriptorSets(FEngine& engine) {
 
     UTILS_UNUSED_IN_RELEASE bool success;
 
-    success = mMaterialParser->getDescriptorBindings(&programDescriptorBindings);
-    assert_invariant(success);
+    if (engine.getBackend() == Backend::OPENGL) {
+        success = mMaterialParser->getDescriptorBindings(&programDescriptorBindings);
+        assert_invariant(success);
+    }
 
     success = mMaterialParser->getDescriptorSetLayout(&this->descriptorSetLayoutDescription);
     assert_invariant(success);
@@ -669,7 +788,7 @@ void MaterialDefinition::processDescriptorSets(FEngine& engine) {
     bool const isLit = isVariantLit || hasShadowMultiplier;
     bool const isSSR = reflectionMode == ReflectionMode::SCREEN_SPACE ||
             refractionMode == RefractionMode::SCREEN_SPACE;
-    bool const hasFog = !(variantFilterMask & UserVariantFilterMask(UserVariantFilterBit::FOG));
+    bool const hasFog = isFogSupported();
 
     this->perViewDescriptorSetLayoutPcfDescription = descriptor_sets::getPerViewDescriptorSetLayout(
             materialDomain, isLit, isSSR, hasFog, false);
@@ -682,17 +801,19 @@ void MaterialDefinition::processDescriptorSets(FEngine& engine) {
     this->perViewDescriptorSetLayoutPcfDescription.label = CString{ name }.append("_perView");
     this->perViewDescriptorSetLayoutS2dDescription.label = CString{ name }.append("_perViewVsm");
 
-    // get the PER_RENDERABLE and PER_VIEW descriptor binding info
-    for (auto&& [bindingPoint, dsl] : {
-            std::pair{ DescriptorSetBindingPoints::PER_RENDERABLE,
-                    descriptor_sets::getPerRenderableLayout() },
-            std::pair{ DescriptorSetBindingPoints::PER_VIEW,
-                    this->perViewDescriptorSetLayoutPcfDescription }}) {
-        Program::DescriptorBindingsInfo& descriptors = programDescriptorBindings[+bindingPoint];
-        descriptors.reserve(dsl.descriptors.size());
-        for (auto const& entry: dsl.descriptors) {
-            auto const& descriptorName = descriptor_sets::getDescriptorName(bindingPoint, entry.binding);
-            descriptors.push_back({ descriptorName, entry.type, entry.binding });
+    if (engine.getBackend() == Backend::OPENGL) {
+        // get the PER_RENDERABLE and PER_VIEW descriptor binding info
+        for (auto&& [bindingPoint, dsl] : {
+                std::pair{ DescriptorSetBindingPoints::PER_RENDERABLE,
+                        descriptor_sets::getPerRenderableLayout() },
+                std::pair{ DescriptorSetBindingPoints::PER_VIEW,
+                        this->perViewDescriptorSetLayoutPcfDescription }}) {
+            Program::DescriptorBindingsInfo& descriptors = programDescriptorBindings[+bindingPoint];
+            descriptors.reserve(dsl.descriptors.size());
+            for (auto const& entry: dsl.descriptors) {
+                auto const& descriptorName = descriptor_sets::getDescriptorName(bindingPoint, entry.binding);
+                descriptors.push_back({ descriptorName, entry.type, entry.binding });
+            }
         }
     }
 
@@ -711,15 +832,13 @@ void MaterialDefinition::processDescriptorSets(FEngine& engine) {
 
 backend::DescriptorSetLayout const& MaterialDefinition::getPerViewDescriptorSetLayoutDescription(
         Variant const variant, bool const useS2dDescriptorSetLayout) const noexcept {
-    if (materialDomain == MaterialDomain::SURFACE) {
-        if (Variant::isValidDepthVariant(variant)) {
-            // Use the layout description used to create the per view depth variant layout.
-            return descriptor_sets::getDepthVariantLayout();
-        }
-        if (Variant::isSSRVariant(variant)) {
-            // Use the layout description used to create the per view SSR variant layout.
-            return descriptor_sets::getSsrVariantLayout();
-        }
+    if (isValidDepthVariant(variant)) {
+        // Use the layout description used to create the per view depth variant layout.
+        return descriptor_sets::getDepthVariantLayout();
+    }
+    if (isSSRVariant(variant)) {
+        // Use the layout description used to create the per view SSR variant layout.
+        return descriptor_sets::getSsrVariantLayout();
     }
     if (useS2dDescriptorSetLayout) {
         return perViewDescriptorSetLayoutS2dDescription;
@@ -732,6 +851,7 @@ Handle<HwProgram> MaterialDefinition::compileProgram(
         ProgramSpecialization const& specialization,
         CompilerPriorityQueue const priorityQueue) const noexcept {
     assert_invariant(engine.hasFeatureLevel(featureLevel));
+    assert_invariant(isVariantValidForDomain(specialization.variant));
     Program pb;
     switch (materialDomain) {
         case MaterialDomain::SURFACE:
@@ -747,17 +867,19 @@ Handle<HwProgram> MaterialDefinition::compileProgram(
     }
     pb.priorityQueue(priorityQueue);
 
-    // Set descriptor sets for the program.
-    // Note: right now, we're going to assume VSM is disabled. In the future, we
-    // may want to provide both to the backend, so that both can be built.
-    pb.descriptorLayout(+DescriptorSetBindingPoints::PER_VIEW,
-            getPerViewDescriptorSetLayoutDescription(
-                    specialization.variant,
-                    Variant::isShadowSampler2DVariant(specialization.variant)));
-    pb.descriptorLayout(+DescriptorSetBindingPoints::PER_RENDERABLE,
-            descriptor_sets::getPerRenderableLayout());
-    pb.descriptorLayout(
-            +DescriptorSetBindingPoints::PER_MATERIAL, descriptorSetLayoutDescription);
+    if (engine.getBackend() == Backend::VULKAN) {
+        // Set descriptor sets for the program.
+        // Lit programs are drawn with the layout matching their S2D bit. Unlit programs have
+        // no S2D bit and get the PCF layout; Vulkan doesn't distinguish the two.
+        pb.descriptorLayout(+DescriptorSetBindingPoints::PER_VIEW,
+                getPerViewDescriptorSetLayoutDescription(
+                        specialization.variant,
+                        isShadowSampler2DVariant(specialization.variant)));
+        pb.descriptorLayout(+DescriptorSetBindingPoints::PER_RENDERABLE,
+                descriptor_sets::getPerRenderableLayout());
+        pb.descriptorLayout(
+                +DescriptorSetBindingPoints::PER_MATERIAL, descriptorSetLayoutDescription);
+    }
 
     auto const program = engine.getDriverApi().createProgram(
             std::move(pb), ImmutableCString{name.c_str_safe()});
@@ -780,7 +902,7 @@ Program MaterialDefinition::getSurfaceProgram(FEngine& engine, MaterialParser co
     Program pb = getProgramWithVariants(engine, parser, specialization, vertexVariant, fragmentVariant);
     pb.multiview(
             engine.getConfig().stereoscopicType == StereoscopicType::MULTIVIEW &&
-            Variant::isStereoVariant(specialization.variant));
+            isStereoVariant(specialization.variant));
     return pb;
 }
 
@@ -797,35 +919,45 @@ Program MaterialDefinition::getProgramWithVariants(FEngine const& engine,
      * Vertex shader
      */
 
-    filaflat::ShaderContent& vsBuilder = engine.getVertexShaderContent();
+    filaflat::ShaderContent vsBuilder;
 
     UTILS_UNUSED_IN_RELEASE bool const vsOK = parser.getShader(vsBuilder, sm,
             vertexVariant, ShaderStage::VERTEX);
 
     FILAMENT_CHECK_POSTCONDITION(isNoop || (vsOK && !vsBuilder.empty()))
             << "The material '" << name.c_str()
-            << "' has not been compiled to include the required GLSL or SPIR-V chunks for the "
-               "vertex shader (variant="
+            << (parser.hasShader(sm, vertexVariant, ShaderStage::VERTEX)
+                       ? "' failed to decode the vertex shader chunk (variant="
+                       : "' has not been compiled to include the required GLSL or SPIR-V chunks "
+                         "for the vertex shader (variant=")
             << variant << ", filtered=" << vertexVariant << ").";
 
     /*
      * Fragment shader
      */
 
-    filaflat::ShaderContent& fsBuilder = engine.getFragmentShaderContent();
+    filaflat::ShaderContent fsBuilder;
 
-    UTILS_UNUSED_IN_RELEASE bool const fsOK = parser.getShader(fsBuilder, sm,
-            fragmentVariant, ShaderStage::FRAGMENT);
+    bool fsOK = parser.getShader(fsBuilder, sm, fragmentVariant, ShaderStage::FRAGMENT);
+    if (!fsOK && isMotionVectorsVariant(variant)) {
+        if (FMaterial const* const defaultMaterial = engine.getDefaultMaterial()) {
+            fsBuilder.clear();
+            fsOK = defaultMaterial->getDefinition().getMaterialParser().getShader(
+                    fsBuilder, sm, fragmentVariant, ShaderStage::FRAGMENT);
+        }
+    }
 
     FILAMENT_CHECK_POSTCONDITION(isNoop || (fsOK && !fsBuilder.empty()))
             << "The material '" << name.c_str()
-            << "' has not been compiled to include the required GLSL or SPIR-V chunks for the "
-               "fragment shader (variant="
+            << (parser.hasShader(sm, fragmentVariant, ShaderStage::FRAGMENT)
+                       ? "' failed to decode the fragment shader chunk (variant="
+                       : "' has not been compiled to include the required GLSL or SPIR-V chunks "
+                         "for the fragment shader (variant=")
             << variant << ", filtered=" << fragmentVariant << ").";
 
     Program program;
-    program.shader(ShaderStage::VERTEX, vsBuilder.data(), vsBuilder.size())
-            .shader(ShaderStage::FRAGMENT, fsBuilder.data(), fsBuilder.size())
+    program.shader(ShaderStage::VERTEX, std::move(vsBuilder))
+            .shader(ShaderStage::FRAGMENT, std::move(fsBuilder))
             .shaderLanguage(parser.getShaderLanguage())
             .diagnostics(name,
                     [variant, vertexVariant, fragmentVariant](CString const& name,
@@ -843,28 +975,38 @@ Program MaterialDefinition::getProgramWithVariants(FEngine const& engine,
         program.attributes(attributeInfo);
     }
 
-    program.descriptorBindings(+DescriptorSetBindingPoints::PER_VIEW,
-            programDescriptorBindings[+DescriptorSetBindingPoints::PER_VIEW]);
-    program.descriptorBindings(+DescriptorSetBindingPoints::PER_RENDERABLE,
-            programDescriptorBindings[+DescriptorSetBindingPoints::PER_RENDERABLE]);
-    program.descriptorBindings(+DescriptorSetBindingPoints::PER_MATERIAL,
-            programDescriptorBindings[+DescriptorSetBindingPoints::PER_MATERIAL]);
+    if (engine.getBackend() == Backend::OPENGL) {
+        program.descriptorBindings(+DescriptorSetBindingPoints::PER_VIEW,
+                programDescriptorBindings[+DescriptorSetBindingPoints::PER_VIEW]);
+        program.descriptorBindings(+DescriptorSetBindingPoints::PER_RENDERABLE,
+                programDescriptorBindings[+DescriptorSetBindingPoints::PER_RENDERABLE]);
+        program.descriptorBindings(+DescriptorSetBindingPoints::PER_MATERIAL,
+                programDescriptorBindings[+DescriptorSetBindingPoints::PER_MATERIAL]);
+    }
     auto constants = FixedCapacityVector<Program::SpecializationConstant>(
             specialization.specializationConstants);
     if (isVariantLit || hasShadowMultiplier) {
         constants[CONFIG_MAX_RESERVED_SPEC_CONSTANTS +
                   +DynamicSpecializationConstants::RUNTIME_CONFIG_HAS_DYNAMIC_LIGHTING] =
                 specialization.specKey.hasDynamicLighting();
+        constants[CONFIG_MAX_RESERVED_SPEC_CONSTANTS +
+                  +DynamicSpecializationConstants::RUNTIME_CONFIG_HAS_EXTRA_DIRECTIONAL_LIGHTS] =
+                specialization.specKey.hasExtraDirectionalLights();
+        constants[CONFIG_MAX_RESERVED_SPEC_CONSTANTS +
+                  +DynamicSpecializationConstants::RUNTIME_CONFIG_HAS_DIRECTIONAL_LIGHTING] =
+                specialization.specKey.hasDirectionalLighting();
+        constants[CONFIG_MAX_RESERVED_SPEC_CONSTANTS +
+                  +DynamicSpecializationConstants::RUNTIME_CONFIG_HAS_SHADOWING] =
+                specialization.specKey.hasShadowReceiver();
     }
+    constants[CONFIG_MAX_RESERVED_SPEC_CONSTANTS +
+              +DynamicSpecializationConstants::RUNTIME_CONFIG_HAS_FOG] =
+            specialization.specKey.hasFog();
+
     program.specializationConstants(std::move(constants));
 
     program.pushConstants(ShaderStage::VERTEX, pushConstants[uint8_t(ShaderStage::VERTEX)]);
     program.pushConstants(ShaderStage::FRAGMENT, pushConstants[uint8_t(ShaderStage::FRAGMENT)]);
-
-    // TODO(exv): we'll probably eventually want to replace this with the hash of the
-    // specialization, but there may be clients which depend on this value being stable across
-    // versions.
-    program.cacheId(hash::combine(size_t(cacheId), variant.key));
 
     return program;
 }
@@ -872,16 +1014,15 @@ Program MaterialDefinition::getProgramWithVariants(FEngine const& engine,
 Handle<HwProgram> MaterialDefinition::prepareProgram(FEngine& engine, DriverApi& driver,
         MaterialParser const& parser, ProgramSpecialization const& specialization,
         CompilerPriorityQueue priorityQueue) const {
-    if (!isValidProgram(specialization.variant, specialization.specKey, engine.getShaderModel(), driver.isStereoSupported())) {
+    if (!isValidProgram(specialization.variant, specialization.specKey, engine.getShaderModel(),
+                driver.isStereoSupported())) {
         return {};
     }
     if (UTILS_LIKELY(engine.features.engine.enable_program_cache && parser == *mMaterialParser)) {
-        Handle<HwProgram>* program = engine.getMaterialCache().getProgramCache().get(specialization,
-                [this, &engine, &parser, &specialization, priorityQueue]() {
-                    return compileProgram(engine, parser, specialization, priorityQueue);
-                });
-        assert_invariant(*program);
-        return *program;
+        Handle<HwProgram> const program = engine.getMaterialCache().getOrAcquireProgram(
+                engine, specialization, *this, parser, priorityQueue, true);
+        assert_invariant(program);
+        return program;
     } else {
         return compileProgram(engine, parser, specialization, priorityQueue);
     }
@@ -892,12 +1033,78 @@ void MaterialDefinition::acquirePrograms(FEngine& engine,
         MaterialParser const& parser,
         Slice<const Program::SpecializationConstant> specializationConstants,
         bool isDefaultMaterial) const {
-    if (UTILS_LIKELY(engine.features.engine.enable_program_cache && parser == *mMaterialParser)) {
-        acquireProgramsImpl<true>(engine, programCache, *this, parser, specializationConstants,
-                isDefaultMaterial);
-    } else {
-        acquireProgramsImpl<false>(engine, programCache, *this, parser, specializationConstants,
-                isDefaultMaterial);
+    bool const useCache =
+            engine.features.engine.enable_program_cache && parser == *mMaterialParser;
+    MaterialCache& materialCache = engine.getMaterialCache();
+    ShaderModel const shaderModel = engine.getShaderModel();
+    bool const isStereoSupported = engine.getDriverApi().isStereoSupported();
+    ProgramSlotMap const& slotMap = getProgramSlotMap();
+    assert_invariant(programCache.size() == slotMap.size());
+
+    ProgramSpecialization specialization = {
+        .definitionId = uniqueId,
+        .specializationConstants = specializationConstants,
+    };
+
+    // We acquire an entry for all variants in the program cache, but we don't compile them.
+    // Programs that are acquired but aren't compiled simply hold onto an empty entry in the program
+    // cache which is initialized later.
+    if (useCache) {
+        for (auto variant: getVariants()) {
+            specialization.variant = variant;
+            for (auto const specKey: DynamicSpecConstKey::getValidKeys(variant,
+                    materialDomain, isVariantLit)) {
+                if (UTILS_LIKELY(isValidProgram(variant, specKey, shaderModel,
+                            isStereoSupported))) {
+                    specialization.specKey = specKey;
+                    if (Handle<HwProgram> program = materialCache.acquireProgram(specialization)) {
+                        programCache[slotMap.map(variant, specKey)] = program;
+                    }
+                }
+            }
+        }
+    }
+
+    if (UTILS_UNLIKELY(isDefaultMaterial && !engine.getDriverApi().isWorkaroundNeeded(
+                Workaround::DISABLE_DEPTH_PRECACHE_FOR_DEFAULT_MATERIAL))) {
+        // Precache depth programs.
+        for (auto variant: getDepthVariants()) {
+            DynamicSpecConstKey const specKey{0};
+            if (UTILS_LIKELY(isValidProgram(variant, specKey, shaderModel,
+                        isStereoSupported))) {
+                specialization.variant = variant;
+                specialization.specKey = specKey;
+                LocalProgramCache::CacheKey mappedKey = slotMap.map(variant, specKey);
+                // Motion vectors programs are only needed by Views that enable motion vectors,
+                // they're compiled lazily (or by warm-up), never at engine init.
+                bool const precache = !isMotionVectorsVariant(variant);
+                if (useCache) {
+                    Handle<HwProgram> const program = UTILS_LIKELY(precache)
+                            ? materialCache.getOrAcquireProgram(engine, specialization, *this,
+                                    parser, CompilerPriorityQueue::HIGH, false)
+                            : materialCache.acquireProgram(specialization);
+                    if (program) {
+                        programCache[mappedKey] = program;
+                    }
+                } else if (UTILS_LIKELY(precache)) {
+                    programCache[mappedKey] = compileProgram(engine, parser,
+                            specialization, CompilerPriorityQueue::HIGH);
+                }
+            }
+        }
+    } else if (useCache) {
+        // Don't precache depth programs, but acquire them.
+        for (auto variant: getDepthVariants()) {
+            DynamicSpecConstKey const specKey{ 0 };
+            if (UTILS_LIKELY(isValidProgram(variant, specKey, shaderModel,
+                        isStereoSupported))) {
+                specialization.variant = variant;
+                specialization.specKey = specKey;
+                if (Handle<HwProgram> program = materialCache.acquireProgram(specialization)) {
+                    programCache[slotMap.map(variant, specKey)] = program;
+                }
+            }
+        }
     }
 }
 
@@ -905,18 +1112,59 @@ void MaterialDefinition::releasePrograms(FEngine& engine,
         Slice<Handle<HwProgram>> programCache, MaterialParser const& parser,
         Slice<const Program::SpecializationConstant> specializationConstants,
         bool isDefaultMaterial) const {
-    if (UTILS_LIKELY(engine.features.engine.enable_program_cache && parser == *mMaterialParser)) {
-        releaseProgramsImpl<true>(engine, programCache, *this, specializationConstants,
-                isDefaultMaterial);
-    } else {
-        releaseProgramsImpl<false>(engine, programCache, *this, specializationConstants,
-                isDefaultMaterial);
+    bool const useCache =
+            engine.features.engine.enable_program_cache && parser == *mMaterialParser;
+    MaterialCache& materialCache = engine.getMaterialCache();
+    ShaderModel const shaderModel = engine.getShaderModel();
+    bool const isStereoSupported = engine.getDriverApi().isStereoSupported();
+    ProgramSlotMap const& slotMap = getProgramSlotMap();
+    assert_invariant(programCache.size() == slotMap.size());
+
+    ProgramSpecialization specialization = {
+        .definitionId = uniqueId,
+        .specializationConstants = specializationConstants,
+    };
+
+    for (auto variant: getVariants()) {
+        for (auto const specKey: DynamicSpecConstKey::getValidKeys(variant,
+                materialDomain, isVariantLit)) {
+            if (UTILS_LIKELY(isValidProgram(variant, specKey, shaderModel,
+                        isStereoSupported))) {
+                Handle<HwProgram>& program = programCache[slotMap.map(variant, specKey)];
+                if (useCache) {
+                    specialization.variant = variant;
+                    specialization.specKey = specKey;
+                    materialCache.releaseProgram(engine, specialization);
+                } else if (program) {
+                    engine.getDriverApi().destroyProgram(program);
+                }
+                program.clear();
+            }
+        }
+    }
+
+    // Only destroy depth programs owned by this material; shared depth
+    // variants borrow their HwProgram from the default material.
+    for (auto variant: getDepthVariants()) {
+        DynamicSpecConstKey const specKey{ 0 };
+        if (UTILS_LIKELY(isValidProgram(variant, specKey, shaderModel, isStereoSupported))) {
+            Handle<HwProgram>& program = programCache[slotMap.map(variant, specKey)];
+            if (useCache) {
+                specialization.variant = variant;
+                specialization.specKey = specKey;
+                materialCache.releaseProgram(engine, specialization);
+            } else if (!isSharedVariant(variant, isDefaultMaterial) && program) {
+                engine.getDriverApi().destroyProgram(program);
+            }
+            program.clear();
+        }
     }
 }
 
 bool MaterialDefinition::isValidProgram(Variant const variant, DynamicSpecConstKey const specKey,
         ShaderModel const sm, bool isStereoSupported) const noexcept {
-    if (!isStereoSupported && Variant::isStereoVariant(variant)) {
+    assert_invariant(isVariantValidForDomain(variant));
+    if (!isStereoSupported && isStereoVariant(variant)) {
         return false;
     }
 
@@ -937,18 +1185,22 @@ bool MaterialDefinition::isValidProgram(Variant const variant, DynamicSpecConstK
         return false;
     }
     if (!mMaterialParser->hasShader(sm, fragmentVariant, ShaderStage::FRAGMENT)) {
-        return false;
+        // Materials with a custom vertex shader but a standard fragment shader omit the motion
+        // vectors fragment shader from their package and share the default material's one.
+        if (!isMotionVectorsVariant(variant)) {
+            return false;
+        }
     }
 
-    if (!DynamicSpecConstKey::isValidProgramSpecKey(variant, specKey, materialDomain,
-                isVariantLit)) {
+    if (filterProgramSpecKey(variant, specKey) != specKey) {
         return false;
     }
 
     return true;
 }
 
-Slice<const Variant> MaterialDefinition::getVariants() const noexcept {
+Slice<const Variant> MaterialDefinition::getVariantsFor(MaterialDomain const materialDomain,
+        bool const isVariantLit) noexcept {
     switch (materialDomain) {
         case MaterialDomain::SURFACE:
             return isVariantLit ? VariantUtils::getLitVariants()
@@ -961,7 +1213,8 @@ Slice<const Variant> MaterialDefinition::getVariants() const noexcept {
     }
 }
 
-Slice<const Variant> MaterialDefinition::getDepthVariants() const noexcept {
+Slice<const Variant> MaterialDefinition::getDepthVariantsFor(
+        MaterialDomain const materialDomain) noexcept {
     switch (materialDomain) {
         case MaterialDomain::SURFACE:
             return VariantUtils::getDepthVariants();
@@ -971,6 +1224,14 @@ Slice<const Variant> MaterialDefinition::getDepthVariants() const noexcept {
             // TODO: implement MaterialDomain::COMPUTE
             PANIC_PRECONDITION("Compute shaders not yet supported");
     }
+}
+
+Slice<const Variant> MaterialDefinition::getVariants() const noexcept {
+    return getVariantsFor(materialDomain, isVariantLit);
+}
+
+Slice<const Variant> MaterialDefinition::getDepthVariants() const noexcept {
+    return getDepthVariantsFor(materialDomain);
 }
 
 } // namespace filament

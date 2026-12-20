@@ -13,19 +13,16 @@
 cd /path/to/filament
 cmake -B out/cmake-debug
 
-# 编译所有测试
-cmake --build out/cmake-debug --target test_animation_asset -j8
-cmake --build out/cmake-debug --target test_gltfio_ext -j8
-cmake --build out/cmake-debug --target test_asset_loader -j8
-cmake --build out/cmake-debug --target test_animation_binding -j8
-cmake --build out/cmake-debug --target test_instance_lifecycle -j8
+cmake --build out/cmake-debug --parallel 8 --target \
+    test_animation_asset test_gltfio_ext test_asset_loader test_animation_binding \
+    test_instance_lifecycle test_bone_matrices test_animator_lifecycle \
+    test_animator_playback test_animator_cache test_animator_crossfade test_animation_cache
+./libs/gltfio_ext/run_tests.sh
 ```
 
-### 运行测试
+### 单独运行测试
 
-> ⚠️ **关键提示：必须从 `out/cmake-debug/libs/gltfio_ext` 目录运行测试！**
->
-> 测试所需的 GLB 资源文件通过 CMake 自动复制到该目录。从其他位置（如项目根目录或 `out/cmake-debug`）运行会导致文件找不到错误。
+直接运行单个测试时，从构建目录启动，以便读取 CMake 复制的 GLB 文件。
 
 ```bash
 # 进入构建目录
@@ -49,17 +46,15 @@ cd out/cmake-debug/libs/gltfio_ext
 
 ## 测试概览
 
-总计：**11个测试可执行文件，129个测试用例**。当前 host 基线为
-**124 passed / 5 explicitly skipped / 0 failed**；缺少 fixture 或测试可执行文件时 runner 会失败，
-不会把依赖缺失记为通过。
+本地 Debug 基线包含 11 个可执行文件、133 项测试，全部通过，无跳过。缺少测试文件或资源时运行脚本应失败。
 
 | 测试文件 | 类型 | 用例数 | 依赖库 | 需要资源 | 功能覆盖 |
 |---------|------|-------|--------|---------|---------|
 | test_animation_asset.cpp | 单元测试 | 22 | gltfio_ext_core | 否 | AnimationAsset 数据验证 |
 | test_gltfio_ext.cpp | 集成测试 | 10 | gltfio_ext + uberarchive_ext | 是 | 基础加载流程与上游损坏输入回归测试 |
-| test_asset_loader.cpp | 集成测试 | 12 | gltfio_ext + uberarchive_ext | 是 | loadAnimationAsset() API |
+| test_asset_loader.cpp | 集成测试 | 13 | gltfio_ext + uberarchive_ext | 是 | loadAnimationAsset() API |
 | test_animation_binding.cpp | 集成测试 | 9 | gltfio_ext + uberarchive_ext | 是 | 骨骼名称映射（含实例化）|
-| test_instance_lifecycle.cpp | 集成测试 | 5 | gltfio_ext + uberarchive_ext | 是 | 多实例隔离、Scene 迁移、扩容、冻结与销毁 |
+| test_instance_lifecycle.cpp | 集成测试 | 9 | gltfio_ext + uberarchive_ext | 是 | 多实例隔离、Scene 迁移、扩容、冻结与销毁 |
 | test_bone_matrices.cpp | 集成测试 | 5 | gltfio_ext + uberarchive_ext | 是 | 骨骼矩阵更新 |
 | test_animator_lifecycle.cpp | 集成测试 | 9 | gltfio_ext + uberarchive_ext | 是 | 资源生命周期 |
 | test_animator_playback.cpp | 集成测试 | 14 | gltfio_ext + uberarchive_ext | 是 | 外部动画播放 |
@@ -139,11 +134,12 @@ joint，并由内嵌动画驱动该 joint；327 / 512 的 GPU smoke 因此会实
 
 **功能**：测试 `AssetLoader::loadAnimationAsset()` 方法，验证从 GLB 文件加载纯动画数据。
 
-**12个测试用例**：
+**13个测试用例**：
 
-#### 错误处理（2个）
+#### 错误处理（3个）
 - `LoadEmptyData` - 空数据处理
 - `LoadInvalidGLB` - 无效 GLB 格式处理
+- `AnimationSourceIsAllOrNothing` - 任一片段或通道提取失败时拒绝整份输入，合法重试保留原始下标
 
 #### 数据提取（5个）
 - `LoadValidAnimatedGLB` - 成功加载有效动画文件
@@ -213,15 +209,18 @@ joint，并由内嵌动画驱动该 joint；327 / 512 的 GPU smoke 因此会实
 
 **功能**：验证同一 `FilamentAsset` 预创建的多个 `FilamentInstance` 可以作为独立运行时实例使用，且资产仍是实例实体的唯一销毁边界。
 
-**5个测试用例**：
-
+- `SkinningBudgetCountsOnlyUsedPalettes` 用实际蒙皮和未引用的超限声明检查编译上限及可恢复失败
+- `CubicSplineUsesSecondsForEveryPath` 对照内外部非均匀关键帧，检查平移、缩放、旋转和形变数据长度
+- `DiagnosticsAndReplacementKeepOnlyUniqueChannels` 检查逐片段歧义、缺失、重名及冲突，校验拒绝后原动画和索引
+- `PartialClipAfterReleaseUsesOriginalTransform` 恢复部分通道未覆盖的初始变换
+- `StepBoundariesAndSingleKeyChannels` 检查阶梯插值边界与单键通道
+- `UnboundChannelsDoNotPublishPlayableClips` 拒绝没有有效绑定的片段
+- `SharedTargetsIndependentAnimators` 检查共享形变数据与独立动画状态
 - `InstancedAssetHasIndependentMutableState` - 验证 root、Animator、Transform、layer mask 和 MaterialInstance 相互隔离
 - `InstanceEntitiesMoveBetweenScenesIndependently` - 验证实例可独立加入、移除和迁移 Scene
 - `PreallocatedInstancesSurviveSourceDataRelease` - 验证冻结后不能再创建实例，但既有实例仍可独立使用外部动画
 - `RetainedSourceDataSupportsLateInstanceExpansion` - 验证资源加载后可用保留的 source data 晚创建独立实例，释放后停止扩容
 - `AssetOwnsEveryInstanceEntity` - 验证销毁资产会回收所有实例实体
-
-这些测试保护 Phase 0 的关键假设：资源数据可以被多个运行时实例共享，但实例状态不能互相污染；`FilamentAsset` 的既有 ownership 语义保持不变。
 
 ---
 
@@ -238,7 +237,7 @@ joint，并由内嵌动画驱动该 joint；327 / 512 的 GPU smoke 因此会实
 - `AlternateUpdateAndReset` - 验证交替调用 update 和 reset
 
 **特点**：
-- 使用特殊的 Engine 配置（commandBufferSizeMB = 96, minCommandBufferSizeMB = 48）
+- 使用特殊的 Engine 配置（commandBufferSizeMB = 96, minCommandBufferSizeMB = 16）
 - 解决 ecorche 327 骨骼导致的 NOOP backend circular buffer overflow 问题
 - 验证之前因 buffer 限制而无法测试的骨骼矩阵功能
 - 确保骨骼动画渲染管线的关键路径受到保护

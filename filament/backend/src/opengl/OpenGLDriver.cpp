@@ -328,9 +328,21 @@ OpenGLDriver::OpenGLDriver(OpenGLPlatform* platform,
     if (driverConfig.asynchronousMode != AsynchronousMode::NONE) {
         mJobQueue = JobQueue::create();
 
-        bool const useThreadWorker =
-                (driverConfig.asynchronousMode == AsynchronousMode::THREAD_PREFERRED) &&
-                UTILS_HAS_THREADING;
+        // The threaded worker needs its own GL context shared with the main one. If the platform
+        // doesn't support extra contexts, createContext() is a no-op and the worker would issue
+        // GL commands without a current context, so fall back to the amortization mode.
+        bool const threadWorkerRequested =
+                driverConfig.asynchronousMode == AsynchronousMode::THREAD_PREFERRED;
+
+        bool const useThreadWorker = threadWorkerRequested &&
+                UTILS_HAS_THREADING && mPlatform.isExtraContextSupported();
+
+        if (UTILS_UNLIKELY(threadWorkerRequested && !useThreadWorker)) {
+            LOG(INFO) << "Asynchronous mode: THREAD_PREFERRED requested, but "
+                      << (UTILS_HAS_THREADING ? "the platform doesn't support additional GL "
+                                                "contexts" : "threading is not available")
+                      << ". Falling back to amortization on the backend thread.";
+        }
 
         if (useThreadWorker) {
             ThreadWorker::Config threadWorkerConfig{
@@ -352,7 +364,8 @@ OpenGLDriver::OpenGLDriver(OpenGLPlatform* platform,
             // The worker operates on the same backend (engine) thread for the Amortization mode,
             // so use the same state.
             mWorkerState = mBackendState;
-            mJobWorker = AmortizationWorker::create(mJobQueue);
+            mJobWorker = AmortizationWorker::create(mJobQueue,
+                    driverConfig.asynchronousFrameBudget);
         }
     }
 }
@@ -373,6 +386,12 @@ Dispatcher OpenGLDriver::getDispatcher() const noexcept {
     return dispatcher;
 }
 
+void OpenGLDriver::execute(std::function<void(void)> const& fn) {
+    // Async uploads run on a shared worker context, so every batch must see their writes.
+    waitIfWorkerSyncPending();
+    DriverBase::execute(fn);
+}
+
 // ------------------------------------------------------------------------------------------------
 // Driver interface concrete implementation
 // ------------------------------------------------------------------------------------------------
@@ -385,7 +404,7 @@ void OpenGLDriver::terminate() {
 
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
     // and make sure to execute all the GpuCommandCompleteOps callbacks
-    executeGpuCommandsCompleteOps();
+    executeGpuCommandsCompleteOps(true);
 
     // as well as the FrameCompleteOps callbacks
     if (UTILS_UNLIKELY(!mFrameCompleteOps.empty())) {
@@ -415,8 +434,11 @@ void OpenGLDriver::terminate() {
         stopServiceThread();
     }
 
+    waitIfWorkerSyncPending();
+
     // wait for the GPU again because JobWorker might have queued more work.
     glFinish();
+    mWorkerSync.terminate();
 
     mContext.destroyState(mBackendState);
     mBackendState = nullptr;
@@ -430,6 +452,23 @@ ShaderModel OpenGLDriver::getShaderModel() const noexcept {
 utils::FixedCapacityVector<ShaderLanguage> OpenGLDriver::getShaderLanguages(
         ShaderLanguage /*preferredLanguage*/) const noexcept {
     return { mContext.isES2() ? ShaderLanguage::ESSL1 : ShaderLanguage::ESSL3 };
+}
+
+void OpenGLDriver::syncIfSharedContext() noexcept {
+    // Amortization runs on the backend context and needs no cross-context sync.
+    if (&getWorkerState() != &getBackendState()) {
+        mWorkerSync.signal(mContext.hasFences());
+    }
+}
+
+void OpenGLDriver::waitIfWorkerSyncPending() noexcept {
+    if (UTILS_UNLIKELY(mWorkerSync.wait())) {
+        getBackendState().rebindSharedObjects();
+        decltype(mInvalidDescriptorSetBindings) allSets;
+        allSets.setValue((1 << MAX_DESCRIPTOR_SET_COUNT) - 1);
+        mInvalidDescriptorSetBindings |= allSets;
+        CHECK_GL_ERROR()
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -793,7 +832,7 @@ void OpenGLDriver::createVertexBufferR(
 
 void OpenGLDriver::createVertexBufferAsyncR(Handle<HwVertexBuffer> vbh,
         uint32_t vertexCount, Handle<HwVertexBufferInfo> vbih,
-        CallbackHandler* handler, CallbackHandler::Callback const callback,
+        CallbackHandler* handler, AsyncCallback const callback,
         void* user, ImmutableCString&& tag) {
     // For object creation, the object should be constructed first to determine the initial settings
     // early. For example, the `asynchronous` field needs to be decided at this stage so that
@@ -808,7 +847,7 @@ void OpenGLDriver::createVertexBufferAsyncR(Handle<HwVertexBuffer> vbh,
     // to fire the callback after any previously-queued worker jobs.
     getJobQueue()->push([this, handler, callback, user]() mutable {
         DEBUG_MARKER_NAME("createVertexBufferAsyncR")
-        scheduleCallback(handler, user, callback);
+        scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
     });
 }
 
@@ -847,7 +886,7 @@ void OpenGLDriver::createIndexBufferAsyncR(
         ElementType const elementType,
         uint32_t indexCount,
         BufferUsage const usage,
-        CallbackHandler* handler, CallbackHandler::Callback const callback, void* user,
+        CallbackHandler* handler, AsyncCallback const callback, void* user,
         ImmutableCString&& tag) {
     uint8_t const elementSize = static_cast<uint8_t>(getElementTypeSize(elementType));
     // For object creation, the object should be constructed first to determine the initial settings
@@ -861,12 +900,22 @@ void OpenGLDriver::createIndexBufferAsyncR(
             tag=std::move(tag)]() mutable {
         DEBUG_MARKER_NAME("createIndexBufferAsyncR")
         createIndexBufferCommon(getWorkerState(), ibh, elementType, indexCount, usage, std::move(tag));
-        // glFlush() should be called when using a shared context for this operation. Without it,
-        // the driver may delay submitting commands to the GPU, preventing other contexts from
-        // seeing the changes immediately. This ensures submitting the current commands right away.
-        glFlush();
-        scheduleCallback(handler, user, callback);
+        syncIfSharedContext();
+        scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
     });
+}
+
+// setVertexBufferObject copies the name as soon as it runs, so the name is made on the backend
+// thread even when the rest of the creation goes to the worker.
+void OpenGLDriver::createBufferObjectName(Handle<HwBufferObject> boh,
+        BufferObjectBinding bindingType) {
+    GLBufferObject* bo = handle_cast<GLBufferObject*>(boh);
+    if (UTILS_UNLIKELY(bindingType == BufferObjectBinding::UNIFORM && getBackendState().isES2())) {
+        bo->gl.id = ++mLastAssignedEmulatedUboId;
+    } else {
+        bo->gl.binding = getBufferBindingType(bindingType);
+        glGenBuffers(1, &bo->gl.id);
+    }
 }
 
 void OpenGLDriver::createBufferObjectCommon(OpenGLState& gl, Handle<HwBufferObject> boh, uint32_t byteCount,
@@ -878,12 +927,9 @@ void OpenGLDriver::createBufferObjectCommon(OpenGLState& gl, Handle<HwBufferObje
 
     GLBufferObject* bo = handle_cast<GLBufferObject*>(boh);
     if (UTILS_UNLIKELY(bindingType == BufferObjectBinding::UNIFORM && gl.isES2())) {
-        bo->gl.id = ++mLastAssignedEmulatedUboId;
         bo->gl.buffer = malloc(byteCount);
         memset(bo->gl.buffer, 0, byteCount);
     } else {
-        bo->gl.binding = getBufferBindingType(bindingType);
-        glGenBuffers(1, &bo->gl.id);
         gl.bindBuffer(bo->gl.binding, bo->gl.id);
         glBufferData(bo->gl.binding, byteCount, nullptr, getBufferUsage(usage));
     }
@@ -901,16 +947,19 @@ void OpenGLDriver::createBufferObjectR(Handle<HwBufferObject> boh, uint32_t byte
     // subsequent backend APIs can handle operations based on this setting.
     construct<GLBufferObject>(boh, byteCount, bindingType, usage, false);
 
+    createBufferObjectName(boh, bindingType);
     createBufferObjectCommon(getBackendState(), boh, byteCount, bindingType, usage, std::move(tag));
 }
 
 void OpenGLDriver::createBufferObjectAsyncR(Handle<HwBufferObject> boh, uint32_t byteCount,
         BufferObjectBinding bindingType, BufferUsage usage, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user, ImmutableCString&& tag) {
+        AsyncCallback const callback, void* user, ImmutableCString&& tag) {
     // For object creation, the object should be constructed first to determine the initial settings
     // early. For example, the `asynchronous` field needs to be decided at this stage so that
     // subsequent backend APIs can handle operations based on this setting.
     construct<GLBufferObject>(boh, byteCount, bindingType, usage, true);
+
+    createBufferObjectName(boh, bindingType);
 
     assert_invariant(getJobQueue());
 
@@ -918,11 +967,8 @@ void OpenGLDriver::createBufferObjectAsyncR(Handle<HwBufferObject> boh, uint32_t
             tag=std::move(tag)]() mutable {
         DEBUG_MARKER_NAME("createBufferObjectAsyncR")
         createBufferObjectCommon(getWorkerState(), boh, byteCount, bindingType, usage, std::move(tag));
-        // glFlush() should be called when using a shared context for this operation. Without it,
-        // the driver may delay submitting commands to the GPU, preventing other contexts from
-        // seeing the changes immediately. This ensures submitting the current commands right away.
-        glFlush();
-        scheduleCallback(handler, user, callback);
+        syncIfSharedContext();
+        scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
     });
 }
 
@@ -1108,6 +1154,15 @@ void OpenGLDriver::createTextureCommon(OpenGLState& gl, Handle<HwTexture> th, Sa
             // on ES2, format and internal format must match
             // FIXME: handle compressed texture format
             internalFormat = textureFormatToFormatAndType(format).first;
+#if !defined(FILAMENT_IOS)
+            if (mContext.ext.EXT_texture_sRGB) {
+                if (format == TextureFormat::SRGB8_A8) {
+                    internalFormat = GL_SRGB_ALPHA_EXT;
+                } else if (format == TextureFormat::SRGB8) {
+                    internalFormat = GL_SRGB_EXT;
+                }
+            }
+#endif  // !defined(FILAMENT_IOS)
         }
 
         if (UTILS_UNLIKELY(t->target == SamplerType::SAMPLER_EXTERNAL)) {
@@ -1186,7 +1241,7 @@ void OpenGLDriver::createTextureR(Handle<HwTexture> th, SamplerType target, uint
 
 void OpenGLDriver::createTextureAsyncR(Handle<HwTexture> th, SamplerType target, uint8_t levels,
         TextureFormat format, uint8_t samples, uint32_t width, uint32_t height, uint32_t depth,
-        TextureUsage usage, CallbackHandler* handler, CallbackHandler::Callback const callback,
+        TextureUsage usage, CallbackHandler* handler, AsyncCallback const callback,
         void* user, ImmutableCString&& tag) {
     // For object creation, the object should be constructed first to determine the initial settings
     // early. For example, the `asynchronous` field needs to be decided at this stage so that
@@ -1200,12 +1255,15 @@ void OpenGLDriver::createTextureAsyncR(Handle<HwTexture> th, SamplerType target,
         DEBUG_MARKER_NAME("createTextureAsyncR")
         createTextureCommon(getWorkerState(), th, target, levels, format, samples, width, height, depth, usage,
                 std::move(tag));
-        // glFlush() should be called when using a shared context for this operation. Without it,
-        // the driver may delay submitting commands to the GPU, preventing other contexts from
-        // seeing the changes immediately. This ensures submitting the current commands right away.
-        glFlush();
-        scheduleCallback(handler, user, callback);
+        syncIfSharedContext();
+        scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
     });
+}
+
+void OpenGLDriver::ensureTextureRef(GLTexture const* src) {
+    if (!src->ref) {
+        src->ref = initHandle<GLTextureRef>();
+    }
 }
 
 void OpenGLDriver::createTextureViewR(Handle<HwTexture> th,
@@ -1219,10 +1277,7 @@ void OpenGLDriver::createTextureViewR(Handle<HwTexture> th,
     FILAMENT_CHECK_PRECONDITION(!src->gl.imported)
             << "TextureView can't be created on imported textures";
 
-    if (!src->ref) {
-        // lazily create the ref handle, because most textures will never get a texture view
-        src->ref = initHandle<GLTextureRef>();
-    }
+    ensureTextureRef(src);
 
     GLTexture* t = construct<GLTexture>(th,
             src->target,
@@ -1248,7 +1303,7 @@ void OpenGLDriver::createTextureViewR(Handle<HwTexture> th,
     t->ref = src->ref;
     GLTextureRef* ref = handle_cast<GLTextureRef*>(t->ref);
     assert_invariant(ref);
-    ref->count++;
+    ref->count.fetch_add(1, std::memory_order_relaxed);
 
     CHECK_GL_ERROR()
     mHandleAllocator.associateTagToHandle(th.getId(), std::move(tag));
@@ -1265,10 +1320,7 @@ void OpenGLDriver::createTextureViewSwizzleCommon(Handle<HwTexture> th, Handle<H
     FILAMENT_CHECK_PRECONDITION(!src->gl.imported)
                     << "TextureView can't be created on imported textures";
 
-    if (!src->ref) {
-        // lazily create the ref handle, because most textures will never get a texture view
-        src->ref = initHandle<GLTextureRef>();
-    }
+    assert_invariant(src->ref);
 
     GLTexture* t = handle_cast<GLTexture*>(th);
     t->gl = src->gl;
@@ -1305,7 +1357,7 @@ void OpenGLDriver::createTextureViewSwizzleCommon(Handle<HwTexture> th, Handle<H
     t->ref = src->ref;
     GLTextureRef* const ref = handle_cast<GLTextureRef*>(t->ref);
     assert_invariant(ref);
-    ref->count++;
+    ref->count.fetch_add(1, std::memory_order_relaxed);
 
     CHECK_GL_ERROR()
     mHandleAllocator.associateTagToHandle(th.getId(), std::move(tag));
@@ -1323,12 +1375,14 @@ void OpenGLDriver::createTextureViewSwizzleR(Handle<HwTexture> th, Handle<HwText
     construct<GLTexture>(th, src->target, src->levels, src->samples, src->width, src->height,
             src->depth, src->format, src->usage, src->asynchronous);
 
+    ensureTextureRef(src);
+
     createTextureViewSwizzleCommon(th, srch, r, g, b, a, std::move(tag));
 }
 
 void OpenGLDriver::createTextureViewSwizzleAsyncR(Handle<HwTexture> th, Handle<HwTexture> srch,
         TextureSwizzle const r, TextureSwizzle const g, TextureSwizzle const b, TextureSwizzle const a,
-        CallbackHandler* handler, CallbackHandler::Callback const callback, void* user,
+        CallbackHandler* handler, AsyncCallback const callback, void* user,
         ImmutableCString&& tag) {
     // For object creation, the object should be constructed first to determine the initial settings
     // early. For example, the `asynchronous` field needs to be decided at this stage so that
@@ -1337,17 +1391,17 @@ void OpenGLDriver::createTextureViewSwizzleAsyncR(Handle<HwTexture> th, Handle<H
     construct<GLTexture>(th, src->target, src->levels, src->samples, src->width, src->height,
             src->depth, src->format, src->usage, src->asynchronous);
 
+    ensureTextureRef(src);
+
     assert_invariant(getJobQueue());
 
+    // No GL commands are issued in the worker thread, so no flush is needed. The job push
+    // keeps ordering, because src->gl is filled in by an earlier async createTexture job.
     getJobQueue()->push([this, th, srch, r, g, b, a, handler, callback, user,
             tag=std::move(tag)]() mutable {
         DEBUG_MARKER_NAME("createTextureViewSwizzleAsyncR")
         createTextureViewSwizzleCommon(th, srch, r, g, b, a, std::move(tag));
-        // glFlush() should be called when using a shared context for this operation. Without it,
-        // the driver may delay submitting commands to the GPU, preventing other contexts from
-        // seeing the changes immediately. This ensures submitting the current commands right away.
-        glFlush();
-        scheduleCallback(handler, user, callback);
+        scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
     });
 }
 
@@ -1368,7 +1422,17 @@ void OpenGLDriver::createTextureExternalImage2R(Handle<HwTexture> th, SamplerTyp
     }
     assert_invariant(internalFormat);
 
-    GLTexture* const t = construct<GLTexture>(th, target, 1, 1, width, height, 1, format, usage, false);
+    uint8_t levels = mPlatform.getExternalImageMipLevels(image); // 1 unless mipmap-complete
+    assert_invariant(levels >= 1);
+    if (UTILS_UNLIKELY(levels > 1 && target != SamplerType::SAMPLER_2D)) {
+        // Only a GL_TEXTURE_2D import can be mipmapped: GL_TEXTURE_EXTERNAL_OES doesn't support
+        // mipmaps and its material sampler is authored as samplerExternalOES, which cannot be
+        // bound to a GL_TEXTURE_2D. Keep those imports single-level.
+        LOG(WARNING) << "External image has mipmaps, but the texture is not SAMPLER_2D; only "
+                        "the base level will be sampled.";
+        levels = 1;
+    }
+    GLTexture* const t = construct<GLTexture>(th, target, levels, 1, width, height, 1, format, usage, false);
     assert_invariant(t);
 
     t->externalTexture = mPlatform.createExternalImageTexture();
@@ -1383,6 +1447,9 @@ void OpenGLDriver::createTextureExternalImage2R(Handle<HwTexture> th, SamplerTyp
         } else {
             t->externalTexture->target = getTextureTargetNotExternal(target);
         }
+        // tell the platform how many levels we sized this texture for, so that it imports the
+        // image with a matching number of levels.
+        t->externalTexture->levels = levels;
 
         t->gl.target = t->externalTexture->target;
         t->gl.id = t->externalTexture->id;
@@ -1390,7 +1457,7 @@ void OpenGLDriver::createTextureExternalImage2R(Handle<HwTexture> th, SamplerTyp
         // because it's not used anywhere for anything important.
         t->gl.internalFormat = internalFormat;
         t->gl.baseLevel = 0;
-        t->gl.maxLevel = 0;
+        t->gl.maxLevel = levels - 1;
         t->gl.external = true; // forces bindTexture() call (they're never cached)
     }
 
@@ -1532,7 +1599,7 @@ void OpenGLDriver::importTextureR(Handle<HwTexture> th, intptr_t const id,
 void OpenGLDriver::importTextureAsyncR(Handle<HwTexture> th, intptr_t const id,
         SamplerType target, uint8_t levels, TextureFormat format, uint8_t samples,
         uint32_t width, uint32_t height, uint32_t depth, TextureUsage usage,
-        CallbackHandler* handler, CallbackHandler::Callback const callback, void* user,
+        CallbackHandler* handler, AsyncCallback const callback, void* user,
         ImmutableCString&& tag) {
 
     // For object creation, the object should be constructed first to determine the initial settings
@@ -1542,16 +1609,14 @@ void OpenGLDriver::importTextureAsyncR(Handle<HwTexture> th, intptr_t const id,
 
     assert_invariant(getJobQueue());
 
+    // No GL commands are issued in the worker thread, so no flush is needed. The job push
+    // fires the callback after any previously queued worker jobs.
     getJobQueue()->push([this, th, id, target, levels, format, samples, width, height, depth, usage,
             handler, callback, user, tag=std::move(tag)]() mutable {
         DEBUG_MARKER_NAME("importTextureAsyncR")
         importTextureCommon(getWorkerState(), th, id, target, levels, format, samples, width, height, depth, usage,
             std::move(tag));
-        // glFlush() should be called when using a shared context for this operation. Without it,
-        // the driver may delay submitting commands to the GPU, preventing other contexts from
-        // seeing the changes immediately. This ensures submitting the current commands right away.
-        glFlush();
-        scheduleCallback(handler, user, callback);
+        scheduleAsyncCallback(handler, callback, user, AsyncCallStatus::COMPLETED);
     });
 }
 
@@ -2298,6 +2363,8 @@ void OpenGLDriver::destroyIndexBuffer(Handle<HwIndexBuffer> ibh) {
     if (ibh) {
         GLIndexBuffer const* ib = handle_cast<const GLIndexBuffer*>(ibh);
         if (ib->asynchronous) {
+            // The worker deletes the name, so drop it from the backend cache here.
+            getBackendState().unbindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->gl.buffer);
             getJobQueue()->push([this, ibh]() {
                 destroyIndexBufferCommon(getWorkerState(), ibh);
             });
@@ -2325,6 +2392,10 @@ void OpenGLDriver::destroyBufferObject(Handle<HwBufferObject> boh) {
     if (boh) {
         GLBufferObject const* bo = handle_cast<const GLBufferObject*>(boh);
         if (bo->asynchronous) {
+            // The worker deletes the name, so drop it from the backend cache here.
+            if (!(bo->bindingType == BufferObjectBinding::UNIFORM && getBackendState().isES2())) {
+                getBackendState().unbindBuffer(bo->gl.binding, bo->gl.id);
+            }
             getJobQueue()->push([this, boh]() {
                 destroyBufferObjectCommon(getWorkerState(), boh);
             });
@@ -2370,12 +2441,17 @@ void OpenGLDriver::destroyTextureCommon(OpenGLState& gl, Handle<HwTexture> th) {
     GLTexture* t = handle_cast<GLTexture*>(th);
     if (UTILS_LIKELY(!t->gl.imported)) {
         if (UTILS_LIKELY(t->usage & TextureUsage::SAMPLEABLE)) {
+            // Unbind even if views still share the name. The last reference may be dropped on
+            // the other thread, which can't clear this cache.
+            gl.unbindTexture(t->gl.target, t->gl.id);
             // drop a reference
             uint16_t count = 0;
             if (UTILS_UNLIKELY(t->ref)) {
                 // the common case is that we don't have a ref handle
                 GLTextureRef* const ref = handle_cast<GLTextureRef*>(t->ref);
-                count = --(ref->count);
+                uint16_t const prev = ref->count.fetch_sub(1, std::memory_order_acq_rel);
+                assert_invariant(prev > 0);
+                count = prev - 1;
                 if (count == 0) {
                     destruct(t->ref, ref);
                 }
@@ -2383,7 +2459,6 @@ void OpenGLDriver::destroyTextureCommon(OpenGLState& gl, Handle<HwTexture> th) {
             if (count == 0) {
                 // if this was the last reference, we destroy the refcount as well as
                 // the GL texture name itself.
-                gl.unbindTexture(t->gl.target, t->gl.id);
                 if (UTILS_UNLIKELY(t->hwStream)) {
                     detachStream(t);
                 }
@@ -2416,6 +2491,10 @@ void OpenGLDriver::destroyTexture(Handle<HwTexture> th) {
     if (th) {
         GLTexture* t = handle_cast<GLTexture*>(th);
         if (t->asynchronous) {
+            // The worker may delete the name, so drop it from the backend cache here.
+            if (t->gl.imported || any(t->usage & TextureUsage::SAMPLEABLE)) {
+                getBackendState().unbindTexture(t->gl.target, t->gl.id);
+            }
             getJobQueue()->push([this, th]() {
                 destroyTextureCommon(getWorkerState(), th);
             });
@@ -2471,6 +2550,7 @@ void OpenGLDriver::destroySwapChain(Handle<HwSwapChain> sch) {
 
     if (sch) {
         GLSwapChain const* sc = handle_cast<GLSwapChain*>(sch);
+        getBackendState().unbindFramebuffer(GL_FRAMEBUFFER);
         mPlatform.destroySwapChain(sc->swapChain);
         destruct(sch, sc);
     }
@@ -2726,7 +2806,9 @@ FenceStatus OpenGLDriver::fenceWait(FenceHandle fh, uint64_t const timeout) {
     using namespace std::chrono;
     auto const now = steady_clock::now();
     steady_clock::time_point until = steady_clock::time_point::max();
-    if (now <= steady_clock::time_point::max() - nanoseconds(timeout)) {
+    if (timeout != FENCE_WAIT_FOR_EVER &&
+        timeout <= (uint64_t)nanoseconds::max().count() &&
+        now <= steady_clock::time_point::max() - nanoseconds(timeout)) {
         until = now + nanoseconds(timeout);
     }
 
@@ -2831,7 +2913,22 @@ bool OpenGLDriver::isTextureFormatSupported(TextureFormat const format) {
         return  ext.EXT_texture_compression_bptc;
     }
     if (isASTCCompression(format)) {
-        return ext.KHR_texture_compression_astc_hdr;
+        return ext.KHR_texture_compression_astc_ldr ||
+               ext.KHR_texture_compression_astc_hdr ||
+               ext.WEBGL_compressed_texture_astc;
+    }
+    switch (format) {
+        case TextureFormat::R16:
+        case TextureFormat::R16_SNORM:
+        case TextureFormat::RG16:
+        case TextureFormat::RG16_SNORM:
+        case TextureFormat::RGB16:
+        case TextureFormat::RGB16_SNORM:
+        case TextureFormat::RGBA16:
+        case TextureFormat::RGBA16_SNORM:
+            return ext.EXT_texture_norm16;
+        default:
+            break;
     }
     if (mContext.isES2()) {
         return textureFormatToFormatAndType(format).first != GL_NONE;
@@ -2883,6 +2980,15 @@ bool OpenGLDriver::isTextureFormatFilterable(TextureFormat format) {
         case TextureFormat::R11F_G11F_B10F:
         case TextureFormat::RGB9_E5:
             return true;
+        case TextureFormat::R16:
+        case TextureFormat::R16_SNORM:
+        case TextureFormat::RG16:
+        case TextureFormat::RG16_SNORM:
+        case TextureFormat::RGB16:
+        case TextureFormat::RGB16_SNORM:
+        case TextureFormat::RGBA16:
+        case TextureFormat::RGBA16_SNORM:
+            return gl.ext.EXT_texture_norm16;
         case TextureFormat::R16F:
         case TextureFormat::RG16F:
         case TextureFormat::RGB16F:
@@ -2946,6 +3052,12 @@ bool OpenGLDriver::isRenderTargetFormatSupported(TextureFormat const format) {
         // Three-component SRGB is a color-renderable texture format in core OpenGL on desktop.
         case TextureFormat::SRGB8:
             return mContext.isAtLeastGL<4, 5>();
+
+        // 16-bit normalized formats from GL_EXT_texture_norm16.
+        case TextureFormat::R16:
+        case TextureFormat::RG16:
+        case TextureFormat::RGBA16:
+            return gl.ext.EXT_texture_norm16;
 
         // Half-float formats, requires extension.
         case TextureFormat::R16F:
@@ -3084,6 +3196,8 @@ bool OpenGLDriver::isWorkaroundNeeded(Workaround const workaround) {
             return mContext.bugs.disable_depth_precache_for_default_material;
         case Workaround::EMULATE_SRGB_SWAPCHAIN:
             return mContext.isES2() && !mPlatform.isSRGBSwapChainSupported();
+        case Workaround::DISABLE_MATERIAL_INSTANCE_UNIFORM_BATCHING:
+            return mContext.bugs.disable_material_instance_uniform_batching;
         default:
             return false;
     }
@@ -3128,6 +3242,26 @@ size_t OpenGLDriver::getMaxTextureSize(SamplerType const target) {
 
 size_t OpenGLDriver::getMaxArrayTextureLayers() {
     return mContext.gets.max_array_texture_layers;
+}
+
+size_t OpenGLDriver::getMaxTextureCount(ShaderStage const stage) {
+    return size_t(stage == ShaderStage::VERTEX ? mContext.gets.max_vertex_texture_image_units
+                                               : mContext.gets.max_texture_image_units);
+}
+
+size_t OpenGLDriver::getMaxSamplerCount(ShaderStage const stage) {
+    // In GL, a texture unit holds both the texture and its sampler.
+    return getMaxTextureCount(stage);
+}
+
+size_t OpenGLDriver::getExternalTextureCost() {
+    // OES_EGL_image_external allows an external texture to use up to 3 texture units, but the
+    // actual number (GL_REQUIRED_TEXTURE_IMAGE_UNITS_OES) is only known per texture.
+    return 2;
+}
+
+size_t OpenGLDriver::getExternalSamplerCost() {
+    return getExternalTextureCost();
 }
 
 size_t OpenGLDriver::getUniformBufferOffsetAlignment() {
@@ -3232,6 +3366,9 @@ void OpenGLDriver::makeCurrent(Handle<HwSwapChain> schDraw, Handle<HwSwapChain> 
 
                 // OpenGL context has changed, resynchronize the state with the cache
                 getBackendState().synchronizeStateAndCache(index);
+                // PlatformEGL recreates the protected context on each switch.
+                mWorkerSync.onContextChanged();
+                waitIfWorkerSyncPending();
                 DLOG(INFO) << "*** OpenGL context change : " << (index ? "protected" : "default");
             });
 
@@ -3278,16 +3415,12 @@ void OpenGLDriver::setVertexBufferObject(Handle<HwVertexBuffer> vbh,
 
 void OpenGLDriver::setVertexBufferObjectAsyncR(AsyncCallId jobId, Handle<HwVertexBuffer> vbh,
         uint32_t const index, Handle<HwBufferObject> boh, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
-    getJobQueue()->push([this, vbh, index, boh, handler, callback, user]() mutable {
-        DEBUG_MARKER_NAME("setVertexBufferObjectAsyncR")
-        setVertexBufferObjectCommon(vbh, index, boh);
-        // glFlush() should be called when using a shared context for this operation. Without it,
-        // the driver may delay submitting commands to the GPU, preventing other contexts from
-        // seeing the changes immediately. This ensures submitting the current commands right away.
-        glFlush();
-        scheduleCallback(handler, user, callback);
-    }, jobId);
+        AsyncCallback const callback, void* user) {
+    DEBUG_MARKER()
+
+    // No GL command to issue, only a buffer name and a version to set, which the draws read.
+    runAsyncCallNow(getJobQueue(), jobId, handler, callback, user,
+            [&] { setVertexBufferObjectCommon(vbh, index, boh); });
 }
 
 void OpenGLDriver::updateIndexBufferCommon(OpenGLState& gl, Handle<HwIndexBuffer> ibh, BufferDescriptor&& p,
@@ -3312,16 +3445,16 @@ void OpenGLDriver::updateIndexBuffer(
 
 void OpenGLDriver::updateIndexBufferAsyncR(AsyncCallId jobId, Handle<HwIndexBuffer> ibh,
         BufferDescriptor&& p, uint32_t const byteOffset, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
-    getJobQueue()->push([this, ibh, p=std::move(p), byteOffset, handler, callback,
-            user]() mutable {
+        AsyncCallback const callback, void* user) {
+    promoteToAsync(handle_cast<GLIndexBuffer*>(ibh));
+
+    getJobQueue()->push([this, ibh, byteOffset,
+            bufferRelease = AsyncBufferRelease(this, std::move(p)),
+            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
         DEBUG_MARKER_NAME("updateIndexBufferAsyncR")
-        updateIndexBufferCommon(getWorkerState(), ibh, std::move(p), byteOffset);
-        // glFlush() should be called when using a shared context for this operation. Without it,
-        // the driver may delay submitting commands to the GPU, preventing other contexts from
-        // seeing the changes immediately. This ensures submitting the current commands right away.
-        glFlush();
-        scheduleCallback(handler, user, callback);
+        updateIndexBufferCommon(getWorkerState(), ibh, bufferRelease.detach(), byteOffset);
+        syncIfSharedContext();
+        completion.schedule(AsyncCallStatus::COMPLETED);
     }, jobId);
 }
 
@@ -3365,16 +3498,16 @@ void OpenGLDriver::updateBufferObject(
 
 void OpenGLDriver::updateBufferObjectAsyncR(AsyncCallId jobId, Handle<HwBufferObject> boh,
         BufferDescriptor&& bd, uint32_t const byteOffset, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
-    getJobQueue()->push([this, boh, bd=std::move(bd), byteOffset, handler, callback,
-            user]() mutable {
+        AsyncCallback const callback, void* user) {
+    promoteToAsync(handle_cast<GLBufferObject*>(boh));
+
+    getJobQueue()->push([this, boh, byteOffset,
+            bufferRelease = AsyncBufferRelease(this, std::move(bd)),
+            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
         DEBUG_MARKER_NAME("updateBufferObjectAsyncR")
-        updateBufferObjectCommon(getWorkerState(), boh, std::move(bd), byteOffset);
-        // glFlush() should be called when using a shared context for this operation. Without it,
-        // the driver may delay submitting commands to the GPU, preventing other contexts from
-        // seeing the changes immediately. This ensures submitting the current commands right away.
-        glFlush();
-        scheduleCallback(handler, user, callback);
+        updateBufferObjectCommon(getWorkerState(), boh, bufferRelease.detach(), byteOffset);
+        syncIfSharedContext();
+        completion.schedule(AsyncCallStatus::COMPLETED);
     }, jobId);
 }
 
@@ -3396,7 +3529,8 @@ void OpenGLDriver::updateBufferObjectUnsynchronized(
         assert_invariant(bo->gl.id);
         assert_invariant(bd.size + byteOffset <= bo->byteCount);
 
-        if (bo->gl.binding != GL_UNIFORM_BUFFER) {
+        if (bo->gl.binding != GL_UNIFORM_BUFFER ||
+                getBackendState().bugs.disable_map_buffer_for_updates) {
             // TODO: use updateBuffer() for all types of buffer? Make sure GL supports that.
             updateBufferObject(boh, std::move(bd), byteOffset);
         } else {
@@ -3468,17 +3602,17 @@ void OpenGLDriver::update3DImageAsyncR(AsyncCallId jobId, Handle<HwTexture> th,
         uint32_t const level, uint32_t const xoffset, uint32_t const yoffset, uint32_t const zoffset,
         uint32_t const width, uint32_t const height, uint32_t const depth,
         PixelBufferDescriptor&& data, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
+        AsyncCallback const callback, void* user) {
+    promoteToAsync(handle_cast<GLTexture*>(th));
+
     getJobQueue()->push([this, th, level, xoffset, yoffset, zoffset, width, height, depth,
-            data=std::move(data), handler, callback, user]() mutable {
+            bufferRelease = AsyncBufferRelease(this, std::move(data)),
+            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
         DEBUG_MARKER_NAME("update3DImageAsync")
         update3DImageCommon(getWorkerState(), th, level, xoffset, yoffset, zoffset, width, height, depth,
-                std::move(data));
-        // glFlush() should be called when using a shared context for this operation. Without it,
-        // the driver may delay submitting commands to the GPU, preventing other contexts from
-        // seeing the changes immediately. This ensures submitting the current commands right away.
-        glFlush();
-        scheduleCallback(handler, user, callback);
+                bufferRelease.detach());
+        syncIfSharedContext();
+        completion.schedule(AsyncCallStatus::COMPLETED);
     }, jobId);
 }
 
@@ -4416,12 +4550,18 @@ void OpenGLDriver::whenGpuCommandsComplete(const std::function<void()>& fn) {
     CHECK_GL_ERROR()
 }
 
-void OpenGLDriver::executeGpuCommandsCompleteOps() noexcept { // NOLINT(*-exception-escape)
+// NOLINTNEXTLINE(*-exception-escape)
+void OpenGLDriver::executeGpuCommandsCompleteOps(bool const afterFinish) noexcept {
     auto& v = mGpuCommandCompleteOps;
     auto it = v.begin();
     while (it != v.end()) {
         auto const& [sync, fn] = *it;
-        GLenum const syncStatus = glClientWaitSync(sync, 0, 0u);
+        GLenum syncStatus = glClientWaitSync(sync, 0, 0u);
+        if (syncStatus == GL_TIMEOUT_EXPIRED && afterFinish) {
+            // glFinish() has returned, so the commands are complete. WebGL still reports the
+            // fence as unsignaled because it only updates sync status between browser tasks.
+            syncStatus = GL_ALREADY_SIGNALED;
+        }
         switch (syncStatus) {
             case GL_TIMEOUT_EXPIRED:
                 // not ready
@@ -4456,10 +4596,6 @@ void OpenGLDriver::tick(int) {
 #endif
     executeEveryNowAndThenOps();
     getShaderCompilerService().tick();
-    if (getJobWorker()) {
-        // This number is randomly/heuristically chosen. Consider making the number optional.
-        getJobWorker()->process(5);
-    }
 }
 
 void OpenGLDriver::beginFrame(
@@ -4503,6 +4639,11 @@ void OpenGLDriver::setFrameCompletedCallback(Handle<HwSwapChain>,
     DEBUG_MARKER()
 }
 
+bool OpenGLDriver::isPresentationTimeSupported() {
+    // this is a synchronous call
+    return mPlatform.isPresentationTimeSupported();
+}
+
 void OpenGLDriver::setPresentationTime(int64_t const monotonic_clock_ns) {
     DEBUG_MARKER()
     mPlatform.setPresentationTime(monotonic_clock_ns);
@@ -4527,6 +4668,19 @@ void OpenGLDriver::endFrame(UTILS_UNUSED uint32_t const frameId) {
     //glFinish();
     mPlatform.endFrame(frameId);
     insertEventMarker("endFrame");
+
+    // Queued async jobs run after the frame's own work.
+    if (getJobWorker()) {
+        getJobWorker()->processFrame();
+    }
+}
+
+void OpenGLDriver::skipFrame(SkipFrameFlags const flags) {
+    tick(0);
+
+    if (none(flags & SkipFrameFlags::DEFER_ASYNC_WORK) && getJobWorker()) {
+        getJobWorker()->processFrame();
+    }
 }
 
 void OpenGLDriver::updateDescriptorSetBuffer(
@@ -4564,9 +4718,13 @@ void OpenGLDriver::flush(int) {
 
 void OpenGLDriver::finish(int) {
     DEBUG_MARKER()
+    if (getJobWorker()) {
+        getJobWorker()->drain();
+    }
+    waitIfWorkerSyncPending();
     glFinish();
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
-    executeGpuCommandsCompleteOps();
+    executeGpuCommandsCompleteOps(true);
     assert_invariant(mGpuCommandCompleteOps.empty());
 #endif
     executeEveryNowAndThenOps();
@@ -5152,14 +5310,16 @@ void OpenGLDriver::dispatchCompute(Handle<HwProgram> program, uint3 const workGr
 }
 
 void OpenGLDriver::queueCommandAsyncR(AsyncCallId jobId, Invocable<void()>&& command, CallbackHandler* handler,
-        CallbackHandler::Callback const callback, void* user) {
+        AsyncCallback const callback, void* user) {
     assert_invariant(getJobQueue());
-    getJobQueue()->push([this, command=std::move(command), handler, callback, user]() {
+    getJobQueue()->push([this, command=std::move(command),
+            completion = AsyncCompletion(this, handler, callback, user)]() mutable {
+        (void)this; // only used by DEBUG_MARKER_NAME, which is compiled out by default
         DEBUG_MARKER_NAME("queueCommandAsync")
         if (command) {
             command();
         }
-        scheduleCallback(handler, user, callback);
+        completion.schedule(AsyncCallStatus::COMPLETED);
     }, jobId);
 }
 

@@ -94,6 +94,11 @@ struct FFilamentInstance : public FilamentInstance {
     const utils::Entity mRoot;
     FFilamentAsset const* mOwner;
 
+    struct MorphDefaults {
+        utils::Entity entity;
+        utils::FixedCapacityVector<float> weights;
+    };
+    std::vector<MorphDefaults> mInitialWeights;
     std::vector<utils::Entity> mEntities;
     utils::FixedCapacityVector<Variant> mVariants;
     Animator* mAnimator = nullptr;

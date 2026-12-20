@@ -87,7 +87,7 @@ def create_animations(builder, target_node, names, duration):
     return animations
 
 
-def create_glb(joint_count, animation_names, duration, *, include_mesh):
+def create_glb(joint_count, animation_names, duration, *, include_mesh, variant=None):
     builder = GlbBuilder()
     document = {
         "asset": {"version": "2.0", "generator": "XMuscle gltfio_ext fixture generator"},
@@ -139,6 +139,16 @@ def create_glb(joint_count, animation_names, duration, *, include_mesh):
             "skeleton": 0,
         }]
 
+    if variant == "unused":
+        # Keep the skin declaration but make the mesh rigid.
+        del document["nodes"][-1]["skin"]
+        attributes = document["meshes"][0]["primitives"][0]["attributes"]
+        del attributes["JOINTS_0"], attributes["WEIGHTS_0"]
+    elif variant == "duplicates":
+        # The root joint's name also occurs on the mesh. Two other joints share a name.
+        document["nodes"][-1]["name"] = document["nodes"][0]["name"]
+        document["nodes"][-2]["name"] = document["nodes"][-3]["name"]
+
     if animation_names:
         document["animations"] = create_animations(
             builder, joint_count - 1, animation_names, duration)
@@ -169,6 +179,7 @@ def generate_fixture(entry):
         entry.get("animations", []),
         entry.get("animation_duration_seconds", 2.08333325),
         include_mesh=entry["include_mesh"],
+        variant=entry.get("variant"),
     )
 
 

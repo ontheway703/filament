@@ -45,20 +45,13 @@ using namespace utils;
 
 void ShaderGenerator::generateSurfaceMaterialVariantDefines(io::sstream& out,
         ShaderStage const stage, MaterialBuilder::FeatureLevel featureLevel,
-        MaterialInfo const& material, filament::Variant const variant) noexcept {
-
-    bool const litVariants = material.isLit || material.hasShadowMultiplier;
+        MaterialInfo const& material, filament::Variant const variant,
+        UserVariantFilterMask const variantFilter) noexcept {
 
     assert_invariant(filament::Variant::isValidDepthVariant(variant) ?
         !filament::Variant::isShadowSampler2DVariant(variant) :
         !filament::Variant::isDepthMomentsVariant(variant));
 
-    if (litVariants && variant.hasDirectionalLighting()) {
-        CodeGenerator::generateDefine(out, "VARIANT_HAS_DIRECTIONAL_LIGHTING");
-    }
-    if (litVariants && filament::Variant::isShadowReceiverVariant(variant)) {
-        CodeGenerator::generateDefine(out, "VARIANT_HAS_SHADOWING");
-    }
     if (filament::Variant::isDepthMomentsVariant(variant)) {
         CodeGenerator::generateDefine(out, "VARIANT_HAS_MNT");
     }
@@ -71,6 +64,9 @@ void ShaderGenerator::generateSurfaceMaterialVariantDefines(io::sstream& out,
     if (filament::Variant::isValidDepthVariant(variant)) {
         CodeGenerator::generateDefine(out, "VARIANT_DEPTH");
     }
+    if (filament::Variant::isMotionVectorsVariant(variant)) {
+        CodeGenerator::generateDefine(out, "VARIANT_HAS_MOT");
+    }
 
     switch (stage) {
         case ShaderStage::VERTEX:
@@ -79,9 +75,6 @@ void ShaderGenerator::generateSurfaceMaterialVariantDefines(io::sstream& out,
             }
             break;
         case ShaderStage::FRAGMENT:
-            if (filament::Variant::isFogVariant(variant)) {
-                CodeGenerator::generateDefine(out, "VARIANT_HAS_FOG");
-            }
             if (filament::Variant::isPickingVariant(variant)) {
                 CodeGenerator::generateDefine(out, "VARIANT_HAS_PICKING");
             }
@@ -103,6 +96,10 @@ void ShaderGenerator::generateSurfaceMaterialVariantDefines(io::sstream& out,
 
     if (hasLighting(material, variant)) {
         CodeGenerator::generateDefine(out, "MATERIAL_HAS_LIGHTING");
+    }
+
+    if (hasShadowing(material, variant, variantFilter, featureLevel)) {
+        CodeGenerator::generateDefine(out, "MATERIAL_HAS_SHADOWING");
     }
 
     if (material.instanced) {
@@ -408,7 +405,8 @@ std::string ShaderGenerator::createSurfaceVertexProgram(ShaderModel const shader
         MaterialBuilder::TargetApi const targetApi, MaterialBuilder::TargetLanguage const targetLanguage,
         MaterialBuilder::FeatureLevel const featureLevel,
         MaterialInfo const& material, const filament::Variant variant, Interpolation const interpolation,
-        VertexDomain const vertexDomain, const uint32_t apiLevel) const noexcept {
+        VertexDomain const vertexDomain, UserVariantFilterMask const variantFilter,
+        const uint32_t apiLevel) const noexcept {
 
     assert_invariant(filament::Variant::isValid(variant));
     assert_invariant(mMaterialDomain != MaterialBuilder::MaterialDomain::COMPUTE);
@@ -434,7 +432,9 @@ std::string ShaderGenerator::createSurfaceVertexProgram(ShaderModel const shader
             filament::Variant::isValidDepthVariant(variant) &&
             // must have an empty vertex shader
             mIsMaterialVertexShaderEmpty &&
-            // but must not be MASKED mode
+            // but no custom depth computations
+            !material.userMaterialHasCustomDepth &&
+            // and must not be MASKED mode
             material.blendingMode != BlendingMode::MASKED &&
             // and must not have transparent shadows
             !(material.hasTransparentShadow  &&
@@ -445,7 +445,8 @@ std::string ShaderGenerator::createSurfaceVertexProgram(ShaderModel const shader
         CodeGenerator::generateDefine(vs, "USE_OPTIMIZED_DEPTH_VERTEX_SHADER");
     }
 
-    generateSurfaceMaterialVariantDefines(vs, ShaderStage::VERTEX, featureLevel, material, variant);
+    generateSurfaceMaterialVariantDefines(
+            vs, ShaderStage::VERTEX, featureLevel, material, variant, variantFilter);
 
     generateSurfaceMaterialVariantProperties(vs, mProperties, mDefines);
 
@@ -497,8 +498,7 @@ std::string ShaderGenerator::createSurfaceVertexProgram(ShaderModel const shader
             +PerRenderableBindingPoints::OBJECT_UNIFORMS,
             UibGenerator::getPerRenderableUib());
 
-    const bool litVariants = material.isLit || material.hasShadowMultiplier;
-    if (litVariants && filament::Variant::isShadowReceiverVariant(variant)) {
+    if (hasShadowing(material, variant, variantFilter, featureLevel)) {
         cg.generateUniforms(vs, ShaderStage::FRAGMENT,
                 DescriptorSetBindingPoints::PER_VIEW,
                 +PerViewBindingPoints::SHADOWS,
@@ -565,7 +565,10 @@ std::string ShaderGenerator::createSurfaceFragmentProgram(ShaderModel const shad
     generateUserSpecConstants(cg, fs, mConstants);
 
     generateSurfaceMaterialVariantDefines(
-            fs, ShaderStage::FRAGMENT, featureLevel, material, variant);
+            fs, ShaderStage::FRAGMENT, featureLevel, material, variant, variantFilter);
+
+    bool const materialHasShadowing =
+            hasShadowing(material, variant, variantFilter, featureLevel);
 
     auto const defaultSpecularAO = shaderModel == ShaderModel::MOBILE ?
             SpecularAmbientOcclusion::NONE : SpecularAmbientOcclusion::SIMPLE;
@@ -580,6 +583,13 @@ std::string ShaderGenerator::createSurfaceFragmentProgram(ShaderModel const shad
         CodeGenerator::generateDefine(fs, "HAS_COLORED_PENUMBRA");
     }
 
+    bool const materialHasFog =
+            !(variantFilter & UserVariantFilterMask(UserVariantFilterBit::FOG)) &&
+            !filament::Variant::isValidDepthVariant(variant) &&
+            !filament::Variant::isSSRVariant(variant);
+    if (materialHasFog) {
+        CodeGenerator::generateDefine(fs, "MATERIAL_HAS_FOG");
+    }
     generateSurfaceMaterialVariantProperties(fs, mProperties, mDefines);
 
     MaterialBuilder::PushConstantList fragmentPushConstants;
@@ -630,7 +640,7 @@ std::string ShaderGenerator::createSurfaceFragmentProgram(ShaderModel const shad
         cg.generateUniforms(fs, ShaderStage::FRAGMENT, DescriptorSetBindingPoints::PER_VIEW,
                 +PerViewBindingPoints::LIGHTS, UibGenerator::getLightsUib());
 
-        if (filament::Variant::isShadowReceiverVariant(variant)) {
+        if (materialHasShadowing) {
             cg.generateUniforms(fs, ShaderStage::FRAGMENT, DescriptorSetBindingPoints::PER_VIEW,
                     +PerViewBindingPoints::SHADOWS, UibGenerator::getShadowUib());
         }
@@ -686,7 +696,7 @@ std::string ShaderGenerator::createSurfaceFragmentProgram(ShaderModel const shad
     CodeGenerator::generateSurfaceMaterial(fs, ShaderStage::FRAGMENT);
     CodeGenerator::generateSurfaceParameters(fs, ShaderStage::FRAGMENT);
 
-    if (filament::Variant::isFogVariant(variant)) {
+    if (materialHasFog) {
         CodeGenerator::generateSurfaceFog(fs, ShaderStage::FRAGMENT);
     }
 
@@ -710,11 +720,11 @@ std::string ShaderGenerator::createSurfaceFragmentProgram(ShaderModel const shad
             if (filament::Variant::isSSRVariant(variant)) {
                 CodeGenerator::generateSurfaceReflections(fs, ShaderStage::FRAGMENT);
             } else {
-                CodeGenerator::generateSurfaceLit(fs, ShaderStage::FRAGMENT, variant,
+                CodeGenerator::generateSurfaceLit(fs, ShaderStage::FRAGMENT, materialHasShadowing,
                         material.shading,material.hasCustomSurfaceShading);
             }
         } else {
-            CodeGenerator::generateSurfaceUnlit(fs, ShaderStage::FRAGMENT, variant,
+            CodeGenerator::generateSurfaceUnlit(fs, ShaderStage::FRAGMENT, materialHasShadowing,
                     material.hasShadowMultiplier);
         }
         // entry point
@@ -788,6 +798,9 @@ std::string ShaderGenerator::createPostProcessVertexProgram(ShaderModel const sm
 
     CodeGenerator::generateValueDefine(vs, "LOCATION_POSITION", uint32_t(POSITION));
 
+    // No need to support shading interpolation in post-process programs
+    vs << "#define SHADING_INTERPOLATION\n";
+
     // custom material variables
     size_t variableIndex = 0;
     for (const auto& variable : mVariables) {
@@ -833,6 +846,9 @@ std::string ShaderGenerator::createPostProcessFragmentProgram(ShaderModel const 
     cg.generateCommonProlog(fs, ShaderStage::FRAGMENT, material, {}, apiLevel);
 
     generateUserSpecConstants(cg, fs, mConstants);
+
+    // No need to support shading interpolation in post-process programs
+    fs << "#define SHADING_INTERPOLATION\n";
 
     generatePostProcessMaterialVariantDefines(fs, ShaderStage::FRAGMENT,
             featureLevel, material, PostProcessVariant(variantKey));
@@ -906,6 +922,21 @@ bool ShaderGenerator::hasLighting(MaterialInfo const& material,
         filament::Variant const variant) noexcept {
     return (material.isLit || material.hasShadowMultiplier) &&
            !filament::Variant::isSSRVariant(variant);
+}
+
+bool ShaderGenerator::hasShadowing(MaterialInfo const& material,
+        filament::Variant const variant, UserVariantFilterMask const variantFilter,
+        MaterialBuilder::FeatureLevel const featureLevel) noexcept {
+    return (material.isLit || material.hasShadowMultiplier) &&
+           !(variantFilter & UserVariantFilterMask(UserVariantFilterBit::SHADOW_RECEIVER)) &&
+           // variantFilter: [vsm] keeps S2D programs for non-PCF views (see
+           // determineSurfaceVariants()), but strips their shadowing code.
+           !(filament::Variant::isShadowSampler2DVariant(variant) &&
+                   (variantFilter & UserVariantFilterMask(UserVariantFilterBit::VSM))) &&
+           !filament::Variant::isValidDepthVariant(variant) &&
+           !filament::Variant::isSSRVariant(variant) &&
+           // shadows are not supported on ESSL 1.0
+           featureLevel > MaterialBuilder::FeatureLevel::FEATURE_LEVEL_0;
 }
 
 } // namespace filament

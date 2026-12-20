@@ -237,10 +237,10 @@ while (running) {
     // Render...
 }
 
-// 5. Cleanup (correct order)
-animator->unloadAnimationsFromSource("character_anims");  // 1. Unload first
-// animAsset auto-destructs (unique_ptr)                  // 2. Auto-cleanup
-assetLoader->destroyAsset(meshAsset);                     // 3. Destroy mesh last
+// 5. Cached samples are independent of the input AnimationAsset.
+animAsset.reset();
+animator->unloadAnimationsFromSource("character_anims");
+assetLoader->destroyAsset(meshAsset);
 ```
 
 ---
@@ -284,7 +284,7 @@ LRU (Least Recently Used) cache system for efficient animation management.
 
 **Default settings**:
 - Capacity: 100 animations (~10MB for typical characters)
-- Threshold: 90% bone match rate required
+- Threshold: 90% of named source nodes must match
 
 **Example**:
 ```cpp
@@ -303,13 +303,10 @@ animator->unloadAnimationsFromSource("combat");
 
 ### Bone Mapping
 
-Establishes correspondence between animation skeleton and mesh entities via name matching.
-
-**How it works**:
-1. Animation GLB contains bone hierarchy with names
-2. Mesh GLB contains entities with corresponding names (via NameComponentManager)
-3. `AnimationBinding` matches bones by name and creates transform instance mapping
-4. 90% match rate threshold ensures compatibility
+The resident candidates are skin joints when present, otherwise named entities.
+A mesh sharing a joint name does not displace that joint. Multiple eligible matches
+for one name are ambiguous. The 90% check covers all named source nodes. Callers
+must separately check the specific channels required for a clip.
 
 **Multi-Instance Support**:
 - `createForAsset()`: Bind animations to the base FilamentAsset (simple scenario)
@@ -337,8 +334,8 @@ if (matchRate < 0.9f) {
 
     // Inspect unmatched bones
     const auto& unmatched = binding->getUnmatchedBones();
-    for (size_t nodeIdx : unmatched) {
-        utils::slog.w << "Unmatched: " << animAsset->nodes[nodeIdx].name << "\n";
+    for (auto const& name : unmatched) {
+        utils::slog.w << "Unmatched: " << name << "\n";
     }
 }
 ```
@@ -349,6 +346,15 @@ if (matchRate < 0.9f) {
 
 ### AssetLoader
 
+#### createInstancedAsset()
+
+Pass an optional final `AssetLoader::SkinningLimit*` to diagnose a mesh that
+exceeds the compiled joint palette. The bound is per mesh node and applies
+before GPU allocation. A palette of exactly 256 joints in a WebGL2-limited
+build or 512 in the default build is valid. Unreferenced skins do not count.
+On overflow the loader returns null, leaves the instance array untouched and
+reports `requested > limit`. Other outcomes clear both fields.
+
 #### loadAnimationAsset()
 
 ```cpp
@@ -358,7 +364,9 @@ std::unique_ptr<AnimationAsset> loadAnimationAsset(
 );
 ```
 
-Loads animation data from GLB file without creating mesh geometry.
+Loads animation data without creating mesh geometry. If glTF validation or extraction of any
+clip or channel fails, the entire source is rejected. Clip and channel indices in a loaded asset
+match the original arrays. Binding diagnostics refer to those source indices.
 
 **Parameters**:
 - `bytes`: GLB file data
@@ -382,24 +390,26 @@ if (!animAsset) {
 #### loadAnimationsFromSource()
 
 ```cpp
-size_t loadAnimationsFromSource(
-    const char* sourceId,
-    const AnimationAsset* animAsset
-);
+std::vector<Animator::ChannelIssue> issues;
+size_t loaded = animator->loadAnimationsFromSource(sourceId, animAsset.get(), &issues);
 ```
 
-Loads all animations from an AnimationAsset into the cache with a source identifier.
+The two-argument overload follows the same rules. Cached samplers own their data.
+The input asset may be released after the call. Inspect `issues` first if the
+caller needs the source names. Each entry identifies a skipped `clipIndex` and
+`channelIndex` in that asset. Reasons are `MissingTarget`, `AmbiguousTarget`,
+`DuplicateSource` and `DuplicateChannel`. A duplicate path skips every writer
+for that node and path. Diagnostics survive rejection by the mapping threshold.
 
-**Parameters**:
-- `sourceId`: Source identifier for grouping (e.g., "combat_anims")
-- `animAsset`: Animation asset to load (must remain valid while cached)
+A source is rejected if any clip has no usable channel, its clip keys collide,
+its clip count exceeds capacity or name coverage falls below 90%. A rejected load
+returns zero and preserves the cache. A successful load replaces the same source
+and can evict least-recently-used clips. For stricter policies reserve space for
+both sources, load under a fresh ID and check required targets before adopting it.
 
-**Returns**: Number of animations loaded, `0` on failure (bone mismatch < 90%)
-
-**Notes**:
-- Replaces previous animations from the same `sourceId`
-- Performs bone name matching; requires NameComponentManager
-- Does not take ownership of `animAsset`
+Embedded and cached clips share a sampler. CUBICSPLINE scales both tangents by
+the interval in seconds. Exact keys and single keys hold their authored value.
+Quaternion results are normalized. Weight accessors include all tangent records.
 
 ---
 
@@ -455,7 +465,7 @@ void unloadAnimationsFromSource(const char* sourceId);
 
 Removes all animations from a specific source from the cache.
 
-**Important**: Call this before destroying the associated `AnimationAsset`.
+Repeated unloads are safe. Unloading and clearing the cache do not allocate.
 
 ---
 
@@ -621,23 +631,23 @@ float getMatchRate() const;
 
 Returns the percentage of animation bones successfully matched to mesh entities (0.0 to 1.0).
 
-**Threshold**: 0.9 (90%) is the minimum for reliable animation playback.
+The 0.9 threshold measures name coverage. It does not guarantee complete channel binding.
 
 ---
 
 #### getUnmatchedBones()
 
 ```cpp
-const std::vector<size_t>& getUnmatchedBones() const;
+const std::vector<std::string>& getUnmatchedBones() const;
 ```
 
-Returns indices of animation nodes that failed to match mesh entities.
+Returns names of source nodes without a unique matching resident transform.
 
 **Usage**:
 ```cpp
 if (binding->getMatchRate() < 0.9f) {
-    for (size_t idx : binding->getUnmatchedBones()) {
-        utils::slog.w << "Unmatched: " << animAsset->nodes[idx].name << "\n";
+    for (auto const& name : binding->getUnmatchedBones()) {
+        utils::slog.w << "Unmatched: " << name << "\n";
     }
 }
 ```
@@ -687,11 +697,8 @@ struct Animation {
 
 **Diagnostics**:
 ```cpp
-// Get unmatched bone list
-const auto& unmatchedBones = binding.getUnmatchedBones();
-for (size_t nodeIndex : unmatchedBones) {
-    const auto& node = animAsset->nodes[nodeIndex];
-    utils::slog.w << "Unmatched bone: " << node.name << "\n";
+for (auto const& name : binding->getUnmatchedBones()) {
+    utils::slog.w << "Unmatched bone: " << name << "\n";
 }
 ```
 
@@ -699,17 +706,9 @@ for (size_t nodeIndex : unmatchedBones) {
 
 ### 2. Lifecycle Errors
 
-**Crash when playing animations after unload**:
-
-```cpp
-// ❌ Wrong order
-// animAsset auto-destructs
-animator->unloadAnimationsFromSource("source");  // Too late! Crashes
-
-// ✅ Correct order
-animator->unloadAnimationsFromSource("source");  // 1. Unload first
-// animAsset auto-destructs safely                // 2. Then destroy
-```
+An explicit `AnimationBinding` borrows its input assets. An `Animator` that has
+finished caching clips owns the converted samples. Unloading a source removes its
+clips immediately, even when the caller still owns its original `AnimationAsset`.
 
 **Check before playback**:
 ```cpp
@@ -842,70 +841,15 @@ animator3->updateBoneMatrices();
 
 ## Testing
 
-Run the comprehensive test suite to verify your setup:
+Build the [test targets](test/README.md) and run this command from the repository root.
 
 ```bash
-cd out/cmake-debug/libs/gltfio_ext
-
-# Run all tests (recommended)
-./run_tests.sh
-
-# Or run individually
-./test_animation_asset          # AnimationAsset data structures (21 tests)
-./test_gltfio_ext               # Basic glTF asset loading (3 tests)
-./test_asset_loader             # loadAnimationAsset() API (12 tests)
-./test_animation_binding        # Bone mapping & multi-instance (9 tests)
-./test_bone_matrices            # Bone matrix updates (5 tests, skipped on NOOP backend)
-./test_animator_lifecycle       # Resource lifecycle and memory safety (9 tests)
-./test_animator_playback        # Source management and playback (11 tests)
-./test_animator_cache           # Cache integration (3 tests)
-./test_animator_crossfade       # Animation blending (7 tests)
-./test_animation_cache          # LRU cache system (34 tests)
+./libs/gltfio_ext/run_tests.sh
 ```
 
-### Test Statistics
-
-**Total**: 117 test cases across 10 test files (112 passing + 5 skipped)
-
-| Test File | Tests | Status | Coverage |
-|-----------|-------|--------|----------|
-| `test_animation_asset` | 21 | ✅ Pass | AnimationAsset validation, multi-animation support |
-| `test_gltfio_ext` | 3 | ✅ Pass | FilamentAsset loading, materials, transforms |
-| `test_asset_loader` | 12 | ✅ Pass | Animation-only GLB loading, skin data extraction |
-| `test_animation_binding` | 9 | ✅ Pass | **Bone name mapping, createForInstance() multi-instance** |
-| `test_bone_matrices` | 5 | ⏭️ Skip | updateBoneMatrices() (NOOP backend limitation) |
-| `test_animator_lifecycle` | 9 | ✅ Pass | Safe destruction, load/unload cycles |
-| `test_animator_playback` | 13 | ✅ Pass | Source loading, playback, **gltfio compatibility** |
-| `test_animator_cache` | 3 | ✅ Pass | Cache integration with Animator |
-| `test_animator_crossfade` | 7 | ✅ Pass | Cross-fade, alpha blending, multi-animator sync |
-| `test_animation_cache` | 34 | ✅ Pass | **LRU eviction, hit rate, cache statistics** |
-
-### Test Architecture
-
-Tests are organized by functional layers:
-
-**Core Layer** (AnimationAsset, AssetLoader):
-- Data validation, multi-animation support, error handling
-- Animation-only GLB loading (export_meshes=False in Blender)
-- Skin data extraction (joints, inverseBindMatrices)
-
-**Integration Layer** (AnimationBinding):
-- Bone name mapping with 90% match rate threshold
-- **Multi-instance support**: `createForAsset()` and `createForInstance()`
-- Entity mapping validation, unmatched bone diagnostics
-
-**Playback Layer** (Animator, AnimationCache):
-- External animation loading and source management
-- Name-based animation playback
-- LRU cache eviction, hit rate optimization
-- Cross-fade and alpha blending
-
-**Benefits**:
-- ✅ **Comprehensive coverage**: 115 tests covering all gltfio_ext features
-- ✅ **Real-world validation**: Uses ecorche model (327 bones, 3 animations, 100% match rate)
-- ✅ **Multi-instance testing**: Verifies independent animation bindings
-- ✅ **Cache performance**: Validates LRU eviction and hit rate tracking
-- ✅ **Memory safety**: Lifecycle tests ensure proper resource cleanup
+The runner changes into the build directory to locate the fixtures. See the
+[test inventory](test/README.md#测试概览) for per-executable counts and coverage.
+Bone matrix tests run on NOOP. Check visible deformation and lighting on a GPU.
 
 ---
 

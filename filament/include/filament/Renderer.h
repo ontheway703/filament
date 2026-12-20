@@ -236,6 +236,7 @@ public:
      *
      * @return A pointer to the Engine instance this Renderer is associated to.
      */
+    UTILS_APIGEN_RETAINED
     Engine* UTILS_NONNULL getEngine() noexcept;
 
     /**
@@ -243,6 +244,7 @@ public:
      *
      * @return A constant pointer to the Engine instance this Renderer is associated to.
      */
+    UTILS_APIGEN_RETAINED
     Engine const* UTILS_NONNULL getEngine() const noexcept {
         return const_cast<Renderer *>(this)->getEngine();
     }
@@ -285,21 +287,81 @@ public:
     /**
      * The use of this method is optional. It sets the VSYNC time expressed as the duration in
      * nanosecond since epoch of std::chrono::steady_clock.
-     * If called, passing 0 to vsyncSteadyClockTimeNano in Renderer::BeginFrame will use this
+     * If called, passing 0 to vsyncSteadyClockTimeNano in Renderer::beginFrame will use this
      * time instead.
      * @param steadyClockTimeNano duration in nanosecond since epoch of std::chrono::steady_clock
      * @see Engine::getSteadyClockTimeNano()
-     * @see Renderer::BeginFrame()
+     * @see Renderer::beginFrame()
      */
     void setVsyncTime(uint64_t steadyClockTimeNano) noexcept;
+
+    /**
+     * Hints informing Filament why a frame is being skipped so it can adjust cache eviction and
+     * asynchronous background work accordingly.
+     *
+     * @see skipFrame()
+     */
+    enum class SkipFrameHint : uint8_t {
+        /**
+         * The client is temporarily idle (for example, when scene content has not changed).
+         * Transient caches age out gradually over consecutive skipped frames, and queued
+         * asynchronous operations continue to run.
+         */
+        IDLE = 0,
+
+        /**
+         * The frame is skipped on a spurious VSYNC tick, such as when pacing below the display
+         * refresh rate (see FramePacer::FrameStatus::SKIPPED_SPURIOUS). Transient caches are kept
+         * warm for the next rendered frame, and queued asynchronous operations continue to run.
+         */
+        SPURIOUS = 1,
+
+        /**
+         * The frame is skipped because the display queue is stuffed or the GPU has fallen behind
+         * (see FramePacer::PacingStatus::DISPLAY_STUFFED and hasGpuFallenBehind()). Transient
+         * caches are kept warm for the next rendered frame, and amortized asynchronous operations
+         * are deferred to avoid adding GPU load while the pipeline drains.
+         */
+        DISPLAY_STUFFED = 2,
+
+        /**
+         * The client is stopping rendering and wants unused transient caches (such as FrameGraph
+         * textures and staging buffers) evicted immediately without blocking.
+         *
+         * Because command execution is asynchronous and in-flight GPU frames retain references to
+         * transient resources until completion, a single non-blocking call may not free resources
+         * used by frames still executing on the GPU. To synchronously reclaim all transient memory
+         * before returning (for example, when pausing rendering or handling a system memory trim
+         * callback), drain the GPU before and after calling skipFrame():
+         *
+         * @if JAVA
+         * ~~~~~~~~~~~{.java}
+         * engine.flushAndWait(); // wait for in-flight GPU work to finish
+         * renderer.skipFrame(0, Renderer.SkipFrameHint.RECLAIM_MEMORY); // queue cache eviction
+         * engine.flushAndWait(); // wait for eviction to complete
+         * ~~~~~~~~~~~
+         * @else
+         * ~~~~~~~~~~~{.cpp}
+         * engine->flushAndWait(); // wait for in-flight GPU work to finish
+         * renderer->skipFrame(0, Renderer::SkipFrameHint::RECLAIM_MEMORY); // queue cache eviction
+         * engine->flushAndWait(); // wait for eviction to complete
+         * ~~~~~~~~~~~
+         * @endif
+         */
+        RECLAIM_MEMORY = 3,
+    };
 
     /**
      * Call skipFrame when momentarily skipping frames, for instance if the content of the
      * scene doesn't change.
      *
-     * @param vsyncSteadyClockTimeNano
+     * @param vsyncSteadyClockTimeNano VSYNC timestamp in nanoseconds, or 0 if unavailable.
+     * @param hint Intent hint guiding transient cache eviction and background work.
+     *
+     * @see SkipFrameHint
      */
-    void skipFrame(uint64_t vsyncSteadyClockTimeNano = 0u);
+    void skipFrame(uint64_t vsyncSteadyClockTimeNano = 0u,
+            SkipFrameHint hint = SkipFrameHint::IDLE);
 
     /**
      * Returns true if the current frame should be rendered.
@@ -375,6 +437,9 @@ public:
      *
      * This must be called before endFrame().
      *
+     * @note Not all backends and platforms can schedule the presentation of a frame. This call is
+     *       silently ignored when the presentation time is not supported.
+     *
      * @param monotonic_clock_ns  the presentation configuration timestamp in nanoseconds on the steady clock.
      */
     void setPresentationTime(int64_t monotonic_clock_ns);
@@ -388,6 +453,9 @@ public:
      * can vary on other platforms.
      *
      * This must be called before endFrame().
+     *
+     * @note Not all backends and platforms can schedule the presentation of a frame. This call is
+     *       silently ignored when the presentation time is not supported.
      *
      * @param monotonic_clock  the presentation configuration time point on the steady clock.
      */
@@ -673,6 +741,12 @@ public:
      * renderStandaloneView() must be called outside of beginFrame() / endFrame().
      *
      * @note
+     * Unlike endFrame() and skipFrame(), renderStandaloneView() does not invoke Engine::gc().
+     * Applications that render exclusively with renderStandaloneView() (for example, in a loop)
+     * should call Engine::gc() periodically so destroyed entity IDs and dead components are
+     * reclaimed.
+     *
+     * @note
      * renderStandaloneView() must be called from the Engine's main thread
      * (or external synchronization must be provided). In particular, calls to
      * renderStandaloneView() on different Renderer instances **must** be synchronized.
@@ -775,7 +849,6 @@ public:
     inline void resetUserTime() {
         setMaterialTimeEpoch(std::chrono::steady_clock::now());
     }
-
 
     /**
      * Requests the next frameCount frames to be skipped. For Debugging.

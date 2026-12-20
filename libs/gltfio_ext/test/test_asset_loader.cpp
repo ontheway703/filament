@@ -26,19 +26,20 @@
  * 5. 错误处理和边界情况
  */
 
-#include <gtest/gtest.h>
+#include "materials/uberarchive.h"
 
-#include <gltfio_ext/AssetLoader.h>
 #include <gltfio_ext/AnimationAsset.h>
+#include <gltfio_ext/AssetLoader.h>
 #include <gltfio_ext/MaterialProvider.h>
 
 #include <filament/Engine.h>
 
 #include <math/mat4.h>
 
-#include "materials/uberarchive.h"
+#include <gtest/gtest.h>
 
 #include <fstream>
+#include <string>
 #include <vector>
 
 using namespace filament;
@@ -145,6 +146,46 @@ TEST_F(AssetLoaderTest, LoadInvalidGLB) {
 
     auto asset = mLoader->loadAnimationAsset(invalidData, sizeof(invalidData));
     EXPECT_EQ(asset, nullptr);
+}
+
+TEST_F(AssetLoaderTest, AnimationSourceIsAllOrNothing) {
+    // One key, shared by both clips. The second clip can reuse its sampler across channels.
+    auto load = [this](std::string const& channels) {
+        std::string const source = R"({
+            "asset":{"version":"2.0"},
+            "nodes":[{"name":"A"},{"name":"B"}],
+            "buffers":[{"byteLength":16,
+                "uri":"data:application/octet-stream;base64,AAAAAAAAgD8AAABAAABAQA=="}],
+            "bufferViews":[{"buffer":0,"byteLength":16}],
+            "accessors":[
+                {"bufferView":0,"componentType":5126,"count":1,"type":"SCALAR","min":[0],"max":[0]},
+                {"bufferView":0,"byteOffset":4,"componentType":5126,"count":1,"type":"VEC3"}],
+            "animations":[
+                {"name":"First","samplers":[{"input":0,"output":1}],
+                 "channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]},
+                {"name":"Second","samplers":[{"input":0,"output":1}],
+                 "channels":[)" + channels + R"(]}]
+        })";
+        return mLoader->loadAnimationAsset(reinterpret_cast<uint8_t const*>(source.data()),
+                uint32_t(source.size()));
+    };
+
+    // A VEC3 cannot provide rotations. Retaining only First would report a false success.
+    EXPECT_EQ(load(R"({"sampler":0,"target":{"node":1,"path":"rotation"}})"), nullptr);
+    std::string const last = R"(,{"sampler":0,"target":{"node":0,"path":"translation"}})";
+    // Dropping only the bad channel would move the last one to source index zero.
+    EXPECT_EQ(load(R"({"sampler":0,"target":{"path":"translation"}})" + last), nullptr);
+    EXPECT_EQ(load(R"({"sampler":0,"target":{"node":1,"path":"unsupported"}})" + last), nullptr);
+
+    auto const asset = load(R"({"sampler":0,"target":{"node":1,"path":"translation"}})" + last);
+    ASSERT_NE(asset, nullptr);
+    ASSERT_EQ(asset->getAnimationCount(), 2u);
+    EXPECT_EQ(asset->getAnimation(0).name, "First");
+    auto const& second = asset->getAnimation(1);
+    EXPECT_EQ(second.name, "Second");
+    ASSERT_EQ(second.channels.size(), 2u);
+    EXPECT_EQ(second.channels[0].targetNodeIndex, 1);
+    EXPECT_EQ(second.channels[1].targetNodeIndex, 0);
 }
 
 /**

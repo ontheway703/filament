@@ -43,6 +43,11 @@ public:
     static int sArgc;
     static char** sArgv;
 
+    // True when the runner gave us no native view, which is what --headless_only does. Derived
+    // from the view rather than stored, so that it cannot disagree with what createSwapChain()
+    // below actually produces.
+    static bool isHeadless();
+
     // Takes the name of the image that wasn't correct, without the .png suffix
     static void markImageAsFailure(std::string failedImageName);
 
@@ -50,12 +55,16 @@ public:
 
 protected:
     BackendTest();
+    explicit BackendTest(filament::backend::Platform::DriverConfig const& driverConfig);
     ~BackendTest() override;
     template<typename HandleType>
     filament::backend::Handle<HandleType> addCleanup(filament::backend::Handle<HandleType> handle) {
         return mCleanup->add(handle);
     }
-    void initializeDriver();
+    void initializeDriver(filament::backend::Platform::DriverConfig const& driverConfig);
+
+    // The config every test driver is created with.
+    static filament::backend::Platform::DriverConfig getDriverConfig();
     void executeCommands();
     void flushAndWait();
 

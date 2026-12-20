@@ -122,6 +122,10 @@ static constexpr size_t MAX_PUSH_CONSTANT_COUNT     = 32;   // Vulkan 1.1 spec a
                                                             // of push constant (we assume 4-byte
                                                             // types).
 
+// HwIndexBuffer::count is declared with this width. Shrinking it lowers MAX_INDEX_COUNT everywhere.
+static constexpr size_t INDEX_COUNT_BITS            = 26;
+static constexpr size_t MAX_INDEX_COUNT             = (size_t(1) << INDEX_COUNT_BITS) - 1;
+
 // Per feature level caps
 // Use (int)FeatureLevel to index this array
 static constexpr struct {
@@ -154,6 +158,20 @@ enum class FeatureLevel : uint8_t {
     FEATURE_LEVEL_2,      //!< OpenGL ES 3.1 features + 16 textures units + cubemap arrays
     FEATURE_LEVEL_3       //!< OpenGL ES 3.1 features + 31 textures units + cubemap arrays
 };
+
+constexpr std::string_view to_string(FeatureLevel level) noexcept {
+    switch (level) {
+        case FeatureLevel::FEATURE_LEVEL_0:
+            return "FEATURE_LEVEL_0";
+        case FeatureLevel::FEATURE_LEVEL_1:
+            return "FEATURE_LEVEL_1";
+        case FeatureLevel::FEATURE_LEVEL_2:
+            return "FEATURE_LEVEL_2";
+        case FeatureLevel::FEATURE_LEVEL_3:
+            return "FEATURE_LEVEL_3";
+    }
+    return "UNKNOWN";
+}
 
 /**
  * Selects which driver a particular Engine should use.
@@ -206,7 +224,7 @@ enum class ShaderLanguage {
     WGSL = 5,
 };
 
-constexpr const char* shaderLanguageToString(ShaderLanguage shaderLanguage) noexcept {
+constexpr std::string_view to_string(ShaderLanguage shaderLanguage) noexcept {
     switch (shaderLanguage) {
         case ShaderLanguage::ESSL1:
             return "ESSL 1.0";
@@ -224,6 +242,11 @@ constexpr const char* shaderLanguageToString(ShaderLanguage shaderLanguage) noex
             return "Unspecified";
     }
     return "UNKNOWN";
+}
+
+// DEPRECATED: use to_string(ShaderLanguage)
+constexpr const char* shaderLanguageToString(ShaderLanguage shaderLanguage) noexcept {
+    return to_string(shaderLanguage).data();
 }
 
 enum class ShaderStage : uint8_t {
@@ -516,9 +539,10 @@ struct DescriptorSetLayoutDescriptor {
     friend bool operator==(DescriptorSetLayoutDescriptor const& lhs,
             DescriptorSetLayoutDescriptor const& rhs) noexcept {
         return lhs.type == rhs.type &&
+               lhs.stageFlags == rhs.stageFlags &&
+               lhs.binding == rhs.binding &&
                lhs.flags == rhs.flags &&
-               lhs.count == rhs.count &&
-               lhs.stageFlags == rhs.stageFlags;
+               lhs.count == rhs.count;
     }
 };
 
@@ -1134,12 +1158,18 @@ enum class TextureFormat : uint16_t {
     RGB_BPTC_UNSIGNED_FLOAT,// BC6H unsigned [106]
     RGBA_BPTC_UNORM,        // BC7 [107]
     SRGB_ALPHA_BPTC_UNORM,  // BC7 sRGB [108]
+
+    // 16-bit normalized formats
+    R16, R16_SNORM,         // [109 - 110]
+    RG16, RG16_SNORM,       // [111 - 112]
+    RGB16, RGB16_SNORM,     // [113 - 114]
+    RGBA16, RGBA16_SNORM,   // [115 - 116]
 };
 
 TextureType getTextureType(TextureFormat format) noexcept;
 
 //! Bitmask describing the intended Texture Usage
-enum class TextureUsage : uint16_t {
+enum class UTILS_APIGEN_FLAGS TextureUsage : uint16_t {
     NONE                = 0x0000,
     COLOR_ATTACHMENT    = 0x0001,            //!< Texture can be used as a color attachment
     DEPTH_ATTACHMENT    = 0x0002,            //!< Texture can be used as a depth attachment
@@ -1209,6 +1239,9 @@ constexpr bool isColorFormat(TextureFormat format) noexcept {
         case TextureFormat::R8:
         case TextureFormat::RG8:
         case TextureFormat::RGBA8:
+        case TextureFormat::R16:
+        case TextureFormat::RG16:
+        case TextureFormat::RGBA16:
         case TextureFormat::R16F:
         case TextureFormat::RG16F:
         case TextureFormat::RGBA16F:
@@ -1220,6 +1253,7 @@ constexpr bool isColorFormat(TextureFormat format) noexcept {
         case TextureFormat::SRGB8:
         case TextureFormat::SRGB8_A8:
         case TextureFormat::RGB8:
+        case TextureFormat::RGB16:
         case TextureFormat::RGB565:
         case TextureFormat::RGB5_A1:
         case TextureFormat::RGBA4:
@@ -1274,7 +1308,7 @@ constexpr bool isSignedIntFormat(TextureFormat format) {
 
 //! returns whether this format is a compressed format
 constexpr bool isCompressedFormat(TextureFormat format) noexcept {
-    return format >= TextureFormat::EAC_R11;
+    return format >= TextureFormat::EAC_R11 && format <= TextureFormat::SRGB_ALPHA_BPTC_UNORM;
 }
 
 //! returns whether this format is an ETC2 compressed format
@@ -1762,6 +1796,9 @@ enum class Workaround : uint16_t {
     DISABLE_DEPTH_PRECACHE_FOR_DEFAULT_MATERIAL,
     // Emulate an sRGB swapchain in shader code.
     EMULATE_SRGB_SWAPCHAIN,
+    // WebGL with ANGLE's Metal backend can incur significant overhead when binding many ranges
+    // from a large UBO.
+    DISABLE_MATERIAL_INSTANCE_UNIFORM_BATCHING,
 };
 
 using StereoscopicType = Platform::StereoscopicType;
@@ -1776,7 +1813,44 @@ using AsyncCallId = uint32_t;
 
 static constexpr AsyncCallId InvalidAsyncCallId = std::numeric_limits<AsyncCallId>::max();
 
+/**
+ * Outcome of an asynchronous operation, reported to its completion callback.
+ *
+ * A completion callback that cannot say why it fired is ambiguous: chaining another operation from
+ * a callback that fired because the operation was canceled would proceed on a resource that was
+ * never populated. The caller cannot reconstruct the answer out of band either, because an
+ * operation can be canceled without anyone asking for it (the driver dropping queued work while
+ * shutting down).
+ *
+ * @see AsyncCallback, cancelAsyncJob
+ */
+enum class AsyncCallStatus : uint8_t {
+    COMPLETED,  //!< The operation ran to completion.
+    CANCELED,   //!< The operation never ran: it was canceled, or dropped because the driver is
+                //!< shutting down.
+};
+
+/**
+ * Completion callback of an asynchronous operation.
+ *
+ * This is deliberately not a CallbackHandler::Callback: that one is shared with readPixels(),
+ * fences, buffer release and others, none of which has a cancellation concept.
+ *
+ * @see AsyncCallStatus
+ */
+using AsyncCallback = void(*)(void* user, AsyncCallStatus status);
+
 using AsynchronousMode = Platform::AsynchronousMode;
+
+/**
+ * Behavioral flags passed to DriverApi::skipFrame().
+ */
+enum class SkipFrameFlags : uint8_t {
+    NONE             = 0,
+    KEEP_CACHES      = 1u << 0,
+    EVICT_CACHES     = 1u << 1,
+    DEFER_ASYNC_WORK = 1u << 2,
+};
 
 } // namespace filament::backend
 
@@ -1793,6 +1867,8 @@ template<> struct utils::EnableBitMaskOperators<filament::backend::StencilFace>
 template<> struct utils::EnableBitMaskOperators<filament::backend::BufferUsage>
         : public std::true_type {};
 template<> struct utils::EnableBitMaskOperators<filament::backend::MapBufferAccessFlags>
+        : public std::true_type {};
+template<> struct utils::EnableBitMaskOperators<filament::backend::SkipFrameFlags>
         : public std::true_type {};
 
 template<> struct utils::EnableIntegerOperators<filament::backend::TextureCubemapFace>

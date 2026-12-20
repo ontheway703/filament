@@ -5,8 +5,10 @@
 [main]\
 open fun [getEntityCount](get-entity-count.md)(): [Int](https://kotlinlang.org/api/latest/jvm/stdlib/kotlin-stdlib/kotlin/-int/index.html)
 
-Returns the total number of Entities in the `Scene`, whether alive or not.
+Returns the number of Entities in the Scene. 
+
+Entities destroyed with EntityManager::destroy() are removed lazily after a subsequent garbage collection or the next time a View attached to this Scene is rendered or detached; until then they may still be counted.
 
 #### Return
 
-the total number of Entities in the `Scene`.
+Total number of Entities in the Scene.

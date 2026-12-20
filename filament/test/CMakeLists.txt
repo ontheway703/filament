@@ -63,20 +63,33 @@ if (FILAMENT_BUILD_TESTING)
                 filament_AtlasAllocator_test.cpp
                 test_BufferAllocator.cpp
                 test_BufferAllocatorStress.cpp
+                test_BufferBounds.cpp
                 test_BufferStuffingDetector.cpp
                 test_CircularQueue.cpp
                 test_compact.cpp
+                test_DeformationAndViewMemory.cpp
+                test_EngineAndPostProcessMemory.cpp
+                test_EngineShutdown.cpp
                 test_FenceManager.cpp
                 test_FramePacer.cpp
+                test_HwDescriptorSetLayoutFactory.cpp
+                test_LocalProgramCache.cpp
+                test_RenderPassAutoInstancing.cpp
+                test_TextureCache.cpp
                 test_UboManager.cpp
                 test_VertexBuffer.cpp
                 filament_test_exposure.cpp
                 filament_rendering_test.cpp
+                filament_shadow_test.cpp
                 filament_bimap_test.cpp
                 filament_framegraph_test.cpp
                 filament_test.cpp
                 filament_test_material.cpp
                 ${RESGEN_SOURCE})
+
+        if (FILAMENT_SUPPORTS_MOTION_VECTORS)
+            target_sources(test_${TARGET} PRIVATE filament_motion_vectors_test.cpp)
+        endif()
 
         target_link_libraries(test_${TARGET} PRIVATE filamat filament gtest)
         target_compile_options(test_${TARGET} PRIVATE ${COMPILER_FLAGS})

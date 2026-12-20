@@ -26,11 +26,11 @@
  * various resource management scenarios.
  */
 
-#include <gtest/gtest.h>
+#include "materials/uberarchive.h"
 
+#include <gltfio_ext/AnimationAsset.h>
 #include <gltfio_ext/Animator.h>
 #include <gltfio_ext/AssetLoader.h>
-#include <gltfio_ext/AnimationAsset.h>
 #include <gltfio_ext/FilamentAsset.h>
 #include <gltfio_ext/MaterialProvider.h>
 #include <gltfio_ext/ResourceLoader.h>
@@ -38,10 +38,10 @@
 #include <filament/Engine.h>
 #include <filament/TransformManager.h>
 
-#include <utils/NameComponentManager.h>
 #include <utils/EntityManager.h>
+#include <utils/NameComponentManager.h>
 
-#include "materials/uberarchive.h"
+#include <gtest/gtest.h>
 
 #include <fstream>
 #include <iostream>
@@ -338,11 +338,6 @@ TEST_F(AnimatorTest, ResetToBindPoseBasic) {
     mLoader->destroyAsset(meshAsset);
 }
 
-/**
- * Test: resetToBindPose after releaseSourceData - Failure Path
- *
- * Verifies that resetToBindPose() returns false when source data has been released.
- */
 TEST_F(AnimatorTest, ResetToBindPoseAfterReleaseSourceData) {
     auto meshData = readBinaryFile("ecorche_full.glb");
     if (meshData.empty()) {
@@ -358,12 +353,8 @@ TEST_F(AnimatorTest, ResetToBindPoseAfterReleaseSourceData) {
     auto* animator = meshAsset->getInstance()->getAnimator();
     ASSERT_NE(animator, nullptr);
 
-    // Release source data (makes resetToBindPose unavailable)
     meshAsset->releaseSourceData();
-
-    // Attempt reset - should fail gracefully
-    bool result = animator->resetToBindPose();
-    EXPECT_FALSE(result) << "resetToBindPose() should return false when source data unavailable";
+    EXPECT_TRUE(animator->resetToBindPose());
 
     mLoader->destroyAsset(meshAsset);
 }

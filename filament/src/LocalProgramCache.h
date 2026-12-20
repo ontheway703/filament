@@ -19,15 +19,28 @@
 
 #include "DynamicSpecConstKey.h"
 #include "MaterialDefinition.h"
+#include "ProgramSlotMap.h"
 
 #include <private/filament/Variant.h>
+
+#include <filament/MaterialEnums.h>
 
 #include <backend/DriverApiForward.h>
 #include <backend/DriverEnums.h>
 #include <backend/Handle.h>
 #include <backend/Program.h>
 
+#include <utils/FixedCapacityVector.h>
+#include <utils/InternPool.h>
+#include <utils/Slice.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <string_view>
+#include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace filament {
 
@@ -44,31 +57,20 @@ class LocalProgramCache {
 public:
     using Programs = utils::Slice<const backend::Handle<backend::HwProgram>>;
     using SpecializationConstants = utils::Slice<const backend::Program::SpecializationConstant>;
-    using CacheKey = uint32_t;
+    using SpecializationConstantsRef =
+           utils::InternPool<backend::Program::SpecializationConstant>::Ref;
+    using CacheKey = ProgramSlotMap::Index;
 
     LocalProgramCache() = default;
     LocalProgramCache(LocalProgramCache const& other);
 
     LocalProgramCache& operator=(LocalProgramCache const& other);
 
-    static CacheKey mapCacheEntryKey(Variant const variant,
-            DynamicSpecConstKey specKey) noexcept {
-        // Decouple depth variants from the dynamic specialization space
-        if (Variant::isValidDepthVariant(variant)) {
-            specKey = DynamicSpecConstKey{0};
-        }
-        return (variant.key << DYNAMIC_SPEC_CONST_KEY_BITS) |
-               (specKey.key & ((1 << DYNAMIC_SPEC_CONST_KEY_BITS) - 1));
-    }
-
-    // Initialize for use in a Material.
+    // Initialize for use in a Material, or in a MaterialInstance that has its own set of spec
+    // constants.
     void initializeForMaterial(FEngine& engine, FMaterial const& material,
             utils::FixedCapacityVector<backend::Program::SpecializationConstant>
                     specializationConstants);
-
-    // Initialize for use in a MaterialInstance. Copies the set of spec constants currently in use
-    // from its Material.
-    void initializeForMaterialInstance(FEngine& engine, FMaterial const& material);
 
     bool isInitialized() const noexcept { return mMaterial != nullptr; }
 
@@ -76,9 +78,10 @@ public:
     // Must be called outside of backend render pass.
     // Must be called before getProgram() below.
     backend::Handle<backend::HwProgram> prepareProgram(backend::DriverApi& driver,
-            Variant const variant, DynamicSpecConstKey const specKey,
+            Variant const variant, DynamicSpecConstKey specKey,
             backend::CompilerPriorityQueue const priorityQueue) const noexcept {
-        CacheKey const mappedKey = mapCacheEntryKey(variant, specKey);
+        filterForGetProgram(specKey);
+        CacheKey const mappedKey = mSlotMap->map(variant, specKey);
         backend::Handle<backend::HwProgram> program = mCachedPrograms[mappedKey];
         if (UTILS_LIKELY(program)) {
             return program;
@@ -89,17 +92,17 @@ public:
     // getProgram returns the backend program for the material's given variant.
     // Must be called after prepareProgram().
     [[nodiscard]]
-    backend::Handle<backend::HwProgram> getProgram(Variant variant,
-            DynamicSpecConstKey const specKey) const noexcept {
-        variant = filterVariantForGetProgram(variant);
-        CacheKey const mappedKey = mapCacheEntryKey(variant, specKey);
+    backend::Handle<backend::HwProgram> getProgram(Variant const variant,
+            DynamicSpecConstKey specKey) const noexcept {
+        filterForGetProgram(specKey);
+        CacheKey const mappedKey = mSlotMap->map(variant, specKey);
         backend::Handle<backend::HwProgram> program = mCachedPrograms[mappedKey];
         assert_invariant(program);
         return program;
     }
 
     SpecializationConstants getSpecializationConstants() const noexcept {
-        return mSpecializationConstants;
+        return mSpecializationConstants.get();
     }
 
     Programs getPrograms() const noexcept { return mCachedPrograms.as_slice(); }
@@ -139,14 +142,14 @@ public:
 
 private:
     backend::Handle<backend::HwProgram> prepareProgramSlow(backend::DriverApi& driver,
-            Variant const variant,
-            DynamicSpecConstKey const specKey,
-            backend::CompilerPriorityQueue const priorityQueue) const noexcept;
+            Variant variant,
+            DynamicSpecConstKey specKey,
+            backend::CompilerPriorityQueue priorityQueue) const noexcept;
 
     ProgramSpecialization getProgramSpecialization(Variant variant,
             DynamicSpecConstKey specKey) const noexcept;
 
-    Variant filterVariantForGetProgram(Variant const variant) const noexcept;
+    void filterForGetProgram(DynamicSpecConstKey& specKey) const noexcept;
 
     void setConstantsImpl(utils::FixedCapacityVector<backend::Program::SpecializationConstant>
                     constants) noexcept;
@@ -154,9 +157,14 @@ private:
     backend::Program::SpecializationConstant getConstantImpl(uint32_t id) const noexcept;
     backend::Program::SpecializationConstant getConstantImpl(std::string_view name) const noexcept;
 
+    // Once initialized, a cache always holds exactly the program references for its current
+    // mSpecializationConstants, which terminate() releases.
     FMaterial const* mMaterial = nullptr;
+    // Maps (variant, specKey) to a slot of mCachedPrograms (see
+    // MaterialDefinition::getProgramSlotMap()).
+    ProgramSlotMap const* mSlotMap = nullptr;
     mutable utils::FixedCapacityVector<backend::Handle<backend::HwProgram>> mCachedPrograms;
-    SpecializationConstants mSpecializationConstants;
+    SpecializationConstantsRef mSpecializationConstants;
 };
 
 } // namespace filament

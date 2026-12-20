@@ -28,6 +28,7 @@
 
 #include "vulkan/memory/Resource.h"
 #include "vulkan/memory/ResourcePointer.h"
+#include "vulkan/utils/CommandBufferAgeCounter.h"
 #include "vulkan/utils/Definitions.h"
 #include "vulkan/VulkanCommands.h"
 
@@ -44,13 +45,10 @@ namespace {
 // Counts the total number of descriptors for both vertex and fragment stages.
 template<typename Bitmask>
 inline uint8_t collapsedCount(Bitmask const& mask) {
-    static_assert(sizeof(mask) <= 64);
-    constexpr uint64_t VERTEX_MASK = (1ULL << fvkutils::getFragmentStageShift<Bitmask>()) - 1ULL;
-    constexpr uint64_t FRAGMENT_MASK = (VERTEX_MASK << fvkutils::getFragmentStageShift<Bitmask>());
-    uint64_t val = mask.getValue();
-    val = ((val & VERTEX_MASK) >> fvkutils::getVertexStageShift<Bitmask>()) |
-          ((val & FRAGMENT_MASK) >> fvkutils::getFragmentStageShift<Bitmask>());
-    return (uint8_t) Bitmask(val).count();
+    Bitmask collapsed;
+    size_t const shift = fvkutils::getFragmentStageShift<Bitmask>();
+    mask.forEachSetBit([&](size_t index) { collapsed.set(index % shift); });
+    return (uint8_t) collapsed.count();
 }
 
 } // anonymous namespace
@@ -61,20 +59,20 @@ struct VulkanBufferObject;
 
 struct VulkanDescriptorSetLayout : public HwDescriptorSetLayout, fvkmemory::Resource {
     static constexpr uint8_t UNIQUE_DESCRIPTOR_SET_COUNT = 4;
-    static constexpr uint8_t MAX_BINDINGS = 25;
+    static constexpr uint8_t MAX_BINDINGS = filament::backend::MAX_DESCRIPTOR_COUNT;
 
     using DescriptorSetLayoutArray = std::array<VkDescriptorSetLayout,
             VulkanDescriptorSetLayout::UNIQUE_DESCRIPTOR_SET_COUNT>;
 
     // The bitmask representation of a set layout.
     struct Bitmask {
-        fvkutils::UniformBufferBitmask ubo;         // 8 bytes
-        fvkutils::UniformBufferBitmask dynamicUbo;  // 8 bytes
-        fvkutils::SamplerBitmask sampler;           // 8 bytes
-        fvkutils::InputAttachmentBitmask inputAttachment; // 8 bytes
+        fvkutils::UniformBufferBitmask ubo;               // 16 bytes
+        fvkutils::UniformBufferBitmask dynamicUbo;        // 16 bytes
+        fvkutils::SamplerBitmask sampler;                 // 16 bytes
+        fvkutils::InputAttachmentBitmask inputAttachment; // 16 bytes
 
         // This is a subset of the sampler field.
-        fvkutils::SamplerBitmask externalSampler; // 8 bytes
+        fvkutils::SamplerBitmask externalSampler; // 16 bytes
 
         bool operator==(Bitmask const& right) const {
             return ubo == right.ubo && dynamicUbo == right.dynamicUbo && sampler == right.sampler &&
@@ -84,7 +82,7 @@ struct VulkanDescriptorSetLayout : public HwDescriptorSetLayout, fvkmemory::Reso
 
         static Bitmask fromLayoutDescription(DescriptorSetLayout const& layout);
     };
-    static_assert(sizeof(Bitmask) == 40);
+    static_assert(sizeof(Bitmask) == 80);
 
     // This is a convenience struct to quickly check layout compatibility in terms of descriptor set
     // pools.
@@ -185,11 +183,10 @@ public:
         mResources.push_back(res);
     }
 
-    void referencedBy(VulkanCommandBuffer& commands);
-
-    bool isBound() const {
-        return bool(mSets[mCurrentSetIndex].fenceStatus);
-    }
+    // Records that `commands` binds the current VkDescriptorSet, and reads from its uniform
+    // buffers.
+    void referencedBy(VulkanCommandBuffer& commands,
+            fvkutils::CommandBufferAgeCounter const& ageCounter);
 
     // The current layout used by the descriptor set. This one will match the bindings, including
     // external samplers data.
@@ -209,21 +206,35 @@ public:
 private:
     friend class VulkanDescriptorSetCache;
 
-    void addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn);
+    // Makes `vkSet` the current VkDescriptorSet. Every previous set, including the one that was
+    // current until now, is retired and recycled once no command buffer can use it anymore.
+    void addNewSet(VkDescriptorSet vkSet, OnRecycle&& onRecycleFn,
+            fvkutils::CommandBufferAgeCounter const& ageCounter);
 
-    void gc();
+    // Recycles the retired sets that are no longer in use, i.e. those that no recording or
+    // executing command buffer has bound (including those that were never bound). It also
+    // compacts mSets, which invalidates mCurrentSetIndex.
+    //
+    // This treats *every* entry in mSets as retired, including the current one, so it must only
+    // be called from addNewSet(), immediately before the current set is replaced. Calling it at
+    // any other time would recycle the VkDescriptorSet that getVkSet() still hands out.
+    void recycleRetiredSets(fvkutils::CommandBufferAgeCounter const& ageCounter);
 
     struct InternalVkSet {
         VkDescriptorSet vkSet = {};
         OnRecycle onRecycleFn;
-        std::shared_ptr<VulkanCmdFence> fenceStatus;
+        // The ages of the command buffers that bound this VkDescriptorSet. Every one of them must
+        // have completed before the VkDescriptorSet can be recycled. A single fence would not do,
+        // because the regular and the protected queues may complete out of order.
+        fvkutils::AgeSet ages;
     };
 
     fvkmemory::resource_ptr<VulkanDescriptorSetLayout> mLayout;
     backend::DescriptorSetOffsetArray mOffsets;
     std::vector<fvkmemory::resource_ptr<fvkmemory::Resource>> mResources;
-    uint8_t mCurrentSetIndex;
+    size_t mCurrentSetIndex;
     std::vector<InternalVkSet> mSets;
+    // Bit `i` is set if mResources[i] is a uniform buffer.
     fvkutils::UniformBufferBitmask mUboMask;
 };
 
@@ -252,7 +263,8 @@ struct VulkanRenderTarget : private HwRenderTarget, fvkmemory::Resource {
             VulkanContext const& context, fvkmemory::ResourceManager* resourceManager,
             VmaAllocator allocator, VulkanCommands* commands, uint32_t width, uint32_t height,
             uint8_t samples, VulkanAttachment color[MRT::MAX_SUPPORTED_RENDER_TARGET_COUNT],
-            VulkanAttachment depthStencil, VulkanStagePool& stagePool, uint8_t layerCount);
+            VulkanAttachment depthStencil, VulkanStagePool& stagePool,
+            VulkanSmallImagePool const& smallImagePool, uint8_t layerCount);
 
     ~VulkanRenderTarget();
 
@@ -442,9 +454,15 @@ struct VulkanVertexBuffer : public HwVertexBuffer, fvkmemory::Resource {
         return mAttributes == vbi->getDeclaredAttributes();
     }
 
+    // Records that `commands` reads from the attached buffer objects.
+    void referencedBy(VulkanCommandBuffer& commands,
+            fvkutils::CommandBufferAgeCounter const& ageCounter);
+
 private:
     utils::FixedCapacityVector<VkBuffer> mBuffers;
-    std::vector<fvkmemory::resource_ptr<VulkanBufferObject>> mResources;
+    // The buffer object attached at each buffer index. Command buffers that read from a buffer
+    // object hold its backing memory via referencedBy(), so replacing an entry here is safe.
+    std::array<fvkmemory::resource_ptr<VulkanBufferObject>, MAX_VERTEX_BUFFER_COUNT> mResources;
     VulkanVertexBufferInfo::AttributeBitSet mAttributes;
 };
 
@@ -457,12 +475,18 @@ struct VulkanIndexBuffer : public HwIndexBuffer, fvkmemory::Resource {
           mBuffer(context, allocator, stagePool, bufferCache, VulkanBufferBinding::INDEX,
                   BufferUsage::STATIC, elementSize * indexCount) {}
 
-    inline void loadFromCpu(VulkanCommandBuffer& commands, const void* cpuData, uint32_t byteOffset,
-            uint32_t numBytes) {
-        mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes);
+    // See VulkanBufferProxy::loadFromCpu().
+    inline VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
+            uint32_t byteOffset, uint32_t numBytes) {
+        return mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes);
     }
 
     inline VkBuffer getVkBuffer() const noexcept { return mBuffer.getVkBuffer(); }
+
+    inline void referencedBy(VulkanCommandBuffer& commands,
+            fvkutils::CommandBufferAgeCounter const& ageCounter) {
+        mBuffer.referencedBy(commands, ageCounter);
+    }
 
     VkIndexType const indexType;
 
@@ -475,15 +499,17 @@ struct VulkanBufferObject : public HwBufferObject, fvkmemory::Resource {
             VulkanStagePool& stagePool, VulkanBufferCache& bufferCache, uint32_t byteCount,
             BufferObjectBinding bindingType, BufferUsage usage);
 
-    inline void loadFromCpu(VulkanCommandBuffer& commands, const void* cpuData, uint32_t byteOffset,
-            uint32_t numBytes) {
-        mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes);
+    // See VulkanBufferProxy::loadFromCpu().
+    inline VulkanCommandBuffer* loadFromCpu(VulkanCommands& commands, const void* cpuData,
+            uint32_t byteOffset, uint32_t numBytes) {
+        return mBuffer.loadFromCpu(commands, cpuData, byteOffset, numBytes);
     }
 
     inline VkBuffer getVkBuffer() const noexcept { return mBuffer.getVkBuffer(); }
 
-    inline void referencedBy(VulkanCommandBuffer& commands) {
-        mBuffer.referencedBy(commands);
+    inline void referencedBy(VulkanCommandBuffer& commands,
+            fvkutils::CommandBufferAgeCounter const& ageCounter) {
+        mBuffer.referencedBy(commands, ageCounter);
     }
 
     BufferObjectBinding const bindingType;

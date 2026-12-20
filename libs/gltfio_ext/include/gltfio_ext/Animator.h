@@ -20,6 +20,8 @@
 #include <gltfio_ext/FilamentAsset.h>
 #include <gltfio_ext/FilamentInstance.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -75,15 +77,10 @@ public:
     /**
      * Reset all animated nodes to their bind pose (rest pose / T-pose).
      *
-     * This method reads the original TRS values from the glTF asset source data
-     * and resets all bone node transformations to their initial state. Both the
-     * TransformManager (for visible bone geometry) and bone matrices (for skinned
-     * meshes) are updated.
+     * The asset retains one shared set of initial translation, rotation and scale
+     * values. Reset remains available after releaseSourceData().
      *
-     * NOTE: This requires the source asset data to be available. Do not call this
-     * after releaseSourceData() has been invoked on the asset.
-     *
-     * @return true if successful, false if source data is not available
+     * @return true if the bind pose was restored.
      */
     bool resetToBindPose();
 
@@ -232,19 +229,38 @@ public:
      */
     size_t loadAnimationsFromSource(const char* sourceId, AnimationAsset* asset);
 
+    struct ChannelIssue {
+        enum class Reason : uint8_t {
+            MissingTarget,    //!< No usable recipient for the channel and path.
+            AmbiguousTarget,  //!< Multiple eligible resident entities have this name.
+            DuplicateSource,  //!< Multiple source nodes have this name.
+            DuplicateChannel  //!< Multiple channels drive the same node and path.
+        };
+        size_t clipIndex;
+        size_t channelIndex;
+        Reason reason;
+    };
+
+    //! Reports each skipped channel by index in the input, even on mapping rejection.
+    //! A clip with no usable channels rejects the whole source. A rejected load leaves
+    //! previous clips intact. For stricter policies, load a provisional source and
+    //! inspect its issues before publishing it to callers.
+    size_t loadAnimationsFromSource(const char* sourceId, AnimationAsset* asset,
+            std::vector<ChannelIssue>* issues);
+
     /**
      * 卸载整个源的所有动画
      * Unload all animations from a source
      *
      * @param sourceId Animation source identifier
      */
-    void unloadAnimationsFromSource(const char* sourceId);
+    void unloadAnimationsFromSource(const char* sourceId) noexcept;
 
     /**
      * 清空所有外部动画缓存
      * Clear all external animation cache
      */
-    void clearAnimationCache();
+    void clearAnimationCache() noexcept;
 
     /**
      * 精确播放：使用 sourceId 和 animName 播放动画

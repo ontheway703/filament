@@ -42,6 +42,9 @@ class FilamentAsset;
  */
 class UTILS_PUBLIC FilamentInstance {
 public:
+    /** Restore glTF node or mesh defaults when reusing an instance. */
+    void resetMorphWeights() noexcept;
+
     /**
      * Gets the owner of this instance.
      */
@@ -98,6 +101,8 @@ public:
 
     /**
      * Gets the skin name at skin index.
+     *
+     * Returns null if the skin index is invalid, or if the resources of the asset are not loaded.
      */
     const char* getSkinNameAt(size_t skinIndex) const noexcept;
 

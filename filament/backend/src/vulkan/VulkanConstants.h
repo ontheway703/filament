@@ -88,10 +88,6 @@
 #define FVK_DEBUG_EVERYTHING              (0xFFFFFFFF & ~FVK_DEBUG_PROFILING)
 #define FVK_DEBUG_PERFORMANCE             FVK_DEBUG_SYSTRACE
 
-// Uses DebugUtils extension to set the name of the renderpass. Visible on profilers like AGI and
-// APA.
-#define FVK_DEBUG_DEBUG_UTILS_RENDERPASS_NAME (FVK_DEBUG_DEBUG_UTILS | FVK_DEBUG_GROUP_MARKERS)
-
 #if defined(FILAMENT_BACKEND_DEBUG_FLAG)
 #define FVK_DEBUG_FORWARDED_FLAG (FILAMENT_BACKEND_DEBUG_FLAG & FVK_DEBUG_EVERYTHING)
 #else
@@ -99,7 +95,7 @@
 #endif
 
 #ifndef NDEBUG
-#define FVK_DEBUG_FLAGS (FVK_DEBUG_PERFORMANCE | FVK_DEBUG_FORWARDED_FLAG | FVK_DEBUG_DEBUG_UTILS_RENDERPASS_NAME)
+#define FVK_DEBUG_FLAGS (FVK_DEBUG_PERFORMANCE | FVK_DEBUG_FORWARDED_FLAG)
 #else
 #define FVK_DEBUG_FLAGS 0
 #endif
@@ -220,10 +216,14 @@ constexpr static const int FVK_MAX_PIPELINE_AGE = FVK_MAX_COMMAND_BUFFERS;
 // destroying any unused pipeline object.
 static_assert(FVK_MAX_PIPELINE_AGE >= FVK_MAX_COMMAND_BUFFERS);
 
-// Indicates if the backend must be setup to allow doing a RenderDoc capture.
-//
-// If this is true, the features not supported by RenderDoc must be disabled, otherwise
-// when using RenderDoc the application will crash or will fail to do a capture.
-constexpr static const int FVK_RENDERDOC_CAPTURE_MODE = false;
+#ifndef FVK_MAX_PIPELINE_COUNT
+static constexpr size_t FVK_MAX_PIPELINE_COUNT = 64;
+#endif // FVK_MAX_PIPELINE_COUNT
+
+// Maximum accumulated pipeline binary size (in bytes) before size-based threshold eviction
+// evicts expired pipelines (default: 16 MB).
+#ifndef FVK_MAX_PIPELINE_CACHE_SIZE
+static constexpr size_t FVK_MAX_PIPELINE_CACHE_SIZE = 16u * 1024u * 1024u;
+#endif // FVK_MAX_PIPELINE_CACHE_SIZE
 
 #endif

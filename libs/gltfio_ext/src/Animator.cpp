@@ -28,6 +28,8 @@
 #include <filament/TransformManager.h>
 #include <filament/VertexBuffer.h>
 
+#include <utils/compiler.h>
+#include <utils/debug.h>
 #include <utils/Log.h>
 #include <utils/Logger.h>
 
@@ -37,8 +39,18 @@
 #include <math/vec3.h>
 #include <math/vec4.h>
 
+#include <cgltf.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <string>
+#include <string_view>
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace filament;
@@ -48,12 +60,13 @@ using namespace utils;
 
 namespace filament::gltfio_ext {
 
-using TimeValues = map<float, size_t>;
+using TimeValues = vector<float>;
 using SourceValues = vector<float>;
 using BoneVector = vector<mat4f>;
 
 struct Sampler {
     TimeValues times;
+    vector<size_t> indices;
     SourceValues values;
     enum { LINEAR, STEP, CUBIC } interpolation;
     size_t inputCount = 0;
@@ -168,7 +181,8 @@ struct AnimatorImpl {
 
     void addChannels(const FixedCapacityVector<Entity>& nodeMap, const cgltf_animation& srcAnim,
             Animation& dst);
-    void applyAnimation(const Channel& channel, float t, size_t prevIndex, size_t nextIndex);
+    void applyAnimation(const Channel& channel, float t, float intervalSeconds,
+            size_t prevIndex, size_t nextIndex);
     void stashCrossFade();
     void applyCrossFade(float alpha);
     void resetBoneMatrices(FFilamentInstance* instance);
@@ -180,11 +194,11 @@ struct AnimatorImpl {
     // ========================================
 
     // Phase 2: 核心 API
-    size_t loadAnimationsFromSource(const std::string& sourceId, AnimationAsset* asset);
-    void unloadAnimationsFromSource(const std::string& sourceId);
-    void clearAnimationCache();
+    size_t loadAnimationsFromSource(const std::string& sourceId, AnimationAsset* asset,
+            std::vector<Animator::ChannelIssue>* issues);
+    void unloadAnimationsFromSource(std::string_view sourceId) noexcept;
+    void clearAnimationCache() noexcept;
     void evictLRU(size_t count);
-    bool handleSpaceManagement(const std::string& sourceId, size_t animCount);
     void removeAnimation(const std::string& fullName);
 
     // Phase 3: 播放与查询 API（marked const for backward compatibility）
@@ -219,47 +233,86 @@ struct AnimatorImpl {
     bool loadExternalAnimation(AnimationAsset* animAsset, filament::Engine* engine);
 };
 
+static bool normalizeTimeline(Sampler& dst) {
+    bool strictlyIncreasing = true;
+    for (size_t i = 0, len = dst.times.size(); i < len; ++i) {
+        if (UTILS_UNLIKELY(!std::isfinite(dst.times[i]))) {
+            GLTFIO_EXT_WARN("Animation sampler has non-finite timestamps; animation disabled.");
+            dst.times.clear();
+            return false;
+        }
+        if (i > 0 && UTILS_UNLIKELY(dst.times[i] <= dst.times[i - 1])) {
+            strictlyIncreasing = false;
+        }
+    }
+    dst.inputCount = dst.times.size();
+    if (UTILS_UNLIKELY(!strictlyIncreasing)) {
+        dst.indices.resize(dst.inputCount);
+        for (size_t i = 0; i < dst.inputCount; ++i) {
+            dst.indices[i] = i;
+        }
+        std::sort(dst.indices.begin(), dst.indices.end(), [&dst](size_t a, size_t b) {
+            return dst.times[a] < dst.times[b];
+        });
+        TimeValues sortedTimes(dst.inputCount);
+        for (size_t i = 0; i < dst.inputCount; ++i) {
+            sortedTimes[i] = dst.times[dst.indices[i]];
+            if (i > 0 && sortedTimes[i] == sortedTimes[i - 1]) {
+                GLTFIO_EXT_WARN("Animation sampler has duplicate timestamps; animation disabled.");
+                dst.times.clear();
+                dst.indices.clear();
+                return false;
+            }
+        }
+        dst.times = std::move(sortedTimes);
+    }
+    return true;
+}
+
+// Imports a sampler that has passed validateSampler(). On failure, dst.times is left empty, which
+// disables every channel that uses this sampler (see Animator::applyAnimation).
 static void createSampler(const cgltf_animation_sampler& src, Sampler& dst) {
-    // Copy the time values into a red-black tree.
+    // Unpack time values into a flat sorted vector. cgltf_accessor_unpack_floats honors the
+    // accessor stride and reads meshopt-decoded data when present.
     const cgltf_accessor* timelineAccessor = src.input;
-    const uint8_t* timelineBlob = nullptr;
-    const float* timelineFloats = nullptr;
-    if (timelineAccessor->buffer_view->has_meshopt_compression) {
-        timelineBlob = (const uint8_t*) timelineAccessor->buffer_view->data;
-        timelineFloats = (const float*) (timelineBlob + timelineAccessor->offset);
-    } else {
-        timelineBlob = (const uint8_t*) timelineAccessor->buffer_view->buffer->data;
-        timelineFloats = (const float*) (timelineBlob + timelineAccessor->offset +
-                timelineAccessor->buffer_view->offset);
-    }
-    for (size_t i = 0, len = timelineAccessor->count; i < len; ++i) {
-        dst.times[timelineFloats[i]] = i;
-    }
-    dst.inputCount = timelineAccessor->count;
-    if (UTILS_UNLIKELY(dst.times.size() != dst.inputCount)) {
-        GLTFIO_EXT_WARN("Animation sampler has duplicate timestamps; animation disabled.");
+    dst.times.resize(timelineAccessor->count);
+    if (cgltf_accessor_unpack_floats(timelineAccessor, dst.times.data(), dst.times.size()) !=
+            dst.times.size()) {
+        GLTFIO_EXT_WARN("Unable to read animation timestamps; animation disabled.");
         dst.times.clear();
+        return;
+    }
+    if (!normalizeTimeline(dst)) {
         return;
     }
 
     // Convert source data to float.
     const cgltf_accessor* valuesAccessor = src.output;
+    cgltf_size componentCount;
     switch (valuesAccessor->type) {
         case cgltf_type_scalar:
-            dst.values.resize(valuesAccessor->count);
-            cgltf_accessor_unpack_floats(src.output, &dst.values[0], valuesAccessor->count);
+            componentCount = 1;
             break;
         case cgltf_type_vec3:
-            dst.values.resize(valuesAccessor->count * 3);
-            cgltf_accessor_unpack_floats(src.output, &dst.values[0], valuesAccessor->count * 3);
+            componentCount = 3;
             break;
         case cgltf_type_vec4:
-            dst.values.resize(valuesAccessor->count * 4);
-            cgltf_accessor_unpack_floats(src.output, &dst.values[0], valuesAccessor->count * 4);
+            componentCount = 4;
             break;
         default:
             GLTFIO_EXT_WARN("Unknown animation type.");
+            dst.times.clear();
+            dst.indices.clear();
             return;
+    }
+    dst.values.resize(valuesAccessor->count * componentCount);
+    if (cgltf_accessor_unpack_floats(valuesAccessor, dst.values.data(), dst.values.size()) !=
+            dst.values.size()) {
+        GLTFIO_EXT_WARN("Unable to read animation values; animation disabled.");
+        dst.times.clear();
+        dst.indices.clear();
+        dst.values.clear();
+        return;
     }
 
     switch (src.interpolation) {
@@ -303,29 +356,11 @@ static void setTransformType(const cgltf_animation_channel& src, Channel& dst) {
 // Conversion logic from AnimationAsset to Animator::Animation
 // ========================================
 
-/**
- * 将 AnimationAsset::AnimationSampler 转换为 Animator::Sampler
- * Converts AnimationAsset::AnimationSampler (vector) to Animator::Sampler (map)
- *
- * 核心转换：
- * - times: vector<float> → map<float, size_t>（用于 O(log n) 二分查找）
- * - values: vector<float> → vector<float>（直接复制）
- * - interpolation: 枚举类型转换
- */
 static void convertSampler(const AnimationSampler& srcSampler, Sampler& dstSampler) {
-    // 1. 构建时间映射表：vector → map
-    dstSampler.times.clear();
-    for (size_t i = 0; i < srcSampler.times.size(); i++) {
-        dstSampler.times[srcSampler.times[i]] = i;
-    }
-    dstSampler.inputCount = srcSampler.times.size();
-    if (UTILS_UNLIKELY(dstSampler.times.size() != dstSampler.inputCount)) {
-        GLTFIO_EXT_WARN("External animation sampler has duplicate timestamps; animation disabled.");
-        dstSampler.times.clear();
+    dstSampler.times.assign(srcSampler.times.begin(), srcSampler.times.end());
+    if (!normalizeTimeline(dstSampler)) {
         return;
     }
-
-    // 2. 直接复制值数组（无需转换）
     dstSampler.values = srcSampler.values;
 
     // 3. 转换插值类型枚举
@@ -363,17 +398,45 @@ static void convertAnimation(const AnimationAsset::Animation& srcAnim, Animation
     dstAnim.channels.clear();
 }
 
+// Returns the number of bytes that cgltf_buffer_view_data() can provide for the given bufferView,
+// or 0 if its data is unavailable. The Animator does not rely on cgltf_validate() having accepted
+// the asset, because buffers are not loaded and validated on every code path. For example, the
+// extended loader only loads buffers for assets that have primitives, and builds without a file
+// system allow external resources to be missing.
+static cgltf_size getReadableViewSize(const cgltf_buffer_view* view) {
+    if (view->data) {
+        // Only utility::decodeMeshoptCompression() sets bufferView data, and it allocates exactly
+        // count * stride bytes.
+        if (!view->has_meshopt_compression) {
+            return 0;
+        }
+        const cgltf_meshopt_compression& compression = view->meshopt_compression;
+        if (compression.stride == 0 ||
+                compression.count > std::numeric_limits<cgltf_size>::max() / compression.stride) {
+            return 0;
+        }
+        return std::min(view->size, compression.count * compression.stride);
+    }
+    const cgltf_buffer* buffer = view->buffer;
+    if (!buffer || !buffer->data || view->offset > buffer->size ||
+            view->size > buffer->size - view->offset) {
+        return 0;
+    }
+    return view->size;
+}
+
 static bool accessorFitsView(const cgltf_accessor* accessor) {
     const cgltf_buffer_view* view = accessor->buffer_view;
     if (!view || accessor->is_sparse || accessor->count == 0) {
         return false;
     }
+    const cgltf_size viewSize = getReadableViewSize(view);
     const cgltf_size elementSize = cgltf_calc_size(accessor->type, accessor->component_type);
     const cgltf_size stride = accessor->stride ? accessor->stride : elementSize;
-    if (elementSize == 0 || stride == 0 || accessor->offset > view->size) {
+    if (elementSize == 0 || stride == 0 || accessor->offset > viewSize) {
         return false;
     }
-    const cgltf_size available = view->size - accessor->offset;
+    const cgltf_size available = viewSize - accessor->offset;
     if (elementSize > available) {
         return false;
     }
@@ -446,7 +509,7 @@ static bool validateAnimation(const cgltf_animation& anim) {
 }
 
 Animator::Animator(FFilamentAsset const* asset, FFilamentInstance* instance) {
-    assert(asset->mResourcesLoaded && asset->mSourceAsset);
+    assert(asset->mResourcesValid && asset->mSourceAsset);
     mImpl = new AnimatorImpl();
     mImpl->asset = asset;
     mImpl->instance = instance;
@@ -481,9 +544,9 @@ Animator::Animator(FFilamentAsset const* asset, FFilamentInstance* instance) {
             const cgltf_animation_sampler& srcSampler = srcSamplers[j];
             Sampler& dstSampler = dstAnim.samplers[j];
             createSampler(srcSampler, dstSampler);
-            if (dstSampler.times.size() > 1) {
-                float maxtime = (--dstSampler.times.end())->first;
-                dstAnim.duration = std::max(dstAnim.duration, maxtime);
+            // A constant channel may still supply the last timestamp of the clip.
+            if (!dstSampler.times.empty()) {
+                dstAnim.duration = std::max(dstAnim.duration, dstSampler.times.back());
             }
         }
 
@@ -504,7 +567,11 @@ Animator::Animator(FFilamentAsset const* asset, FFilamentInstance* instance) {
 void Animator::addInstance(FFilamentInstance* instance) {
     const cgltf_data* srcAsset = mImpl->asset->mSourceAsset->hierarchy;
     const cgltf_animation* srcAnims = srcAsset->animations;
-    for (cgltf_size i = 0, len = srcAsset->animations_count; i < len; ++i) {
+    // The animations vector is empty when the constructor rejected the source animations, so it is
+    // used as the loop bound rather than the glTF animation count.
+    assert_invariant(mImpl->animations.empty() ||
+            mImpl->animations.size() == srcAsset->animations_count);
+    for (size_t i = 0, len = mImpl->animations.size(); i < len; ++i) {
         const cgltf_animation& srcAnim = srcAnims[i];
         Animation& dstAnim = mImpl->animations[i];
         mImpl->addChannels(instance->mNodeMap, srcAnim, dstAnim);
@@ -529,11 +596,6 @@ void Animator::resetBoneMatrices() {
 }
 
 bool Animator::resetToBindPose() {
-    // Check if source data is available
-    if (!mImpl->asset->mSourceAsset || !mImpl->asset->mSourceAsset->hierarchy) {
-        return false;
-    }
-
     // If this is a single-instance animator, then reset only this instance.
     if (mImpl->instance) {
         return mImpl->resetToBindPose(mImpl->instance);
@@ -584,14 +646,20 @@ void Animator::updateBoneMatrices() {
 // ========================================
 
 size_t Animator::loadAnimationsFromSource(const char* sourceId, AnimationAsset* asset) {
-    return mImpl->loadAnimationsFromSource(sourceId, asset);
+    return loadAnimationsFromSource(sourceId, asset, nullptr);
 }
 
-void Animator::unloadAnimationsFromSource(const char* sourceId) {
-    mImpl->unloadAnimationsFromSource(sourceId);
+size_t Animator::loadAnimationsFromSource(const char* sourceId, AnimationAsset* asset,
+        std::vector<ChannelIssue>* issues) {
+    if (issues) issues->clear();
+    return sourceId ? mImpl->loadAnimationsFromSource(sourceId, asset, issues) : 0;
 }
 
-void Animator::clearAnimationCache() {
+void Animator::unloadAnimationsFromSource(const char* sourceId) noexcept {
+    if (sourceId) mImpl->unloadAnimationsFromSource(sourceId);
+}
+
+void Animator::clearAnimationCache() noexcept {
     mImpl->clearAnimationCache();
 }
 
@@ -747,8 +815,8 @@ void AnimatorImpl::addChannels(const FixedCapacityVector<Entity>& nodeMap,
     }
 }
 
-void AnimatorImpl::applyAnimation(const Channel& channel, float t, size_t prevIndex,
-        size_t nextIndex) {
+void AnimatorImpl::applyAnimation(const Channel& channel, float t, float intervalSeconds,
+        size_t prevIndex, size_t nextIndex) {
     const Sampler* sampler = channel.sourceData;
     TrsTransformManager::Instance trsNode = trsTransformManager->getInstance(channel.targetEntity);
     TransformManager::Instance node = transformManager->getInstance(channel.targetEntity);
@@ -763,7 +831,7 @@ void AnimatorImpl::applyAnimation(const Channel& channel, float t, size_t prevIn
                 float3 tang0 = srcVec3[prevIndex * 3 + 2];
                 float3 tang1 = srcVec3[nextIndex * 3];
                 float3 vert1 = srcVec3[nextIndex * 3 + 1];
-                scale = cubicSpline(vert0, tang0, vert1, tang1, t);
+                scale = cubicSpline(vert0, tang0, vert1, tang1, t, intervalSeconds);
             } else {
                 scale = ((1 - t) * srcVec3[prevIndex]) + (t * srcVec3[nextIndex]);
             }
@@ -779,7 +847,7 @@ void AnimatorImpl::applyAnimation(const Channel& channel, float t, size_t prevIn
                 float3 tang0 = srcVec3[prevIndex * 3 + 2];
                 float3 tang1 = srcVec3[nextIndex * 3];
                 float3 vert1 = srcVec3[nextIndex * 3 + 1];
-                translation = cubicSpline(vert0, tang0, vert1, tang1, t);
+                translation = cubicSpline(vert0, tang0, vert1, tang1, t, intervalSeconds);
             } else {
                 translation = ((1 - t) * srcVec3[prevIndex]) + (t * srcVec3[nextIndex]);
             }
@@ -795,7 +863,7 @@ void AnimatorImpl::applyAnimation(const Channel& channel, float t, size_t prevIn
                 quatf tang0 = srcQuat[prevIndex * 3 + 2];
                 quatf tang1 = srcQuat[nextIndex * 3];
                 quatf vert1 = srcQuat[nextIndex * 3 + 1];
-                rotation = normalize(cubicSpline(vert0, tang0, vert1, tang1, t));
+                rotation = normalize(cubicSpline(vert0, tang0, vert1, tang1, t, intervalSeconds));
             } else {
                 rotation = slerp(srcQuat[prevIndex], srcQuat[nextIndex], t);
             }
@@ -815,17 +883,19 @@ void AnimatorImpl::applyAnimation(const Channel& channel, float t, size_t prevIn
                 const float* const splineVerts = samplerValues + numMorphTargets;
                 const float* const outTangents = samplerValues + numMorphTargets * 2;
 
-                weights.resize(numMorphTargets);
-                for (int comp = 0; comp < numMorphTargets; ++comp) {
+                const int count = std::min(numMorphTargets, (int) MAX_MORPH_TARGETS);
+                weights.resize(count);
+                for (int comp = 0; comp < count; ++comp) {
                     float vert0 = splineVerts[comp + prevIndex * valuesPerKeyframe];
                     float tang0 = outTangents[comp + prevIndex * valuesPerKeyframe];
                     float tang1 = inTangents[comp + nextIndex * valuesPerKeyframe];
                     float vert1 = splineVerts[comp + nextIndex * valuesPerKeyframe];
-                    weights[comp] = cubicSpline(vert0, tang0, vert1, tang1, t);
+                    weights[comp] = cubicSpline(vert0, tang0, vert1, tang1, t, intervalSeconds);
                 }
             } else {
-                weights.resize(valuesPerKeyframe);
-                for (int comp = 0; comp < valuesPerKeyframe; ++comp) {
+                const int count = std::min(valuesPerKeyframe, (int) MAX_MORPH_TARGETS);
+                weights.resize(count);
+                for (int comp = 0; comp < count; ++comp) {
                     float previous = samplerValues[comp + prevIndex * valuesPerKeyframe];
                     float current = samplerValues[comp + nextIndex * valuesPerKeyframe];
                     weights[comp] = (1 - t) * previous + t * current;
@@ -858,72 +928,20 @@ void AnimatorImpl::resetBoneMatrices(FFilamentInstance* instance) {
 }
 
 bool AnimatorImpl::resetToBindPose(FFilamentInstance* instance) {
-    // Verify source data is available
-    if (!asset->mSourceAsset || !asset->mSourceAsset->hierarchy) {
-        return false;
-    }
-
-    cgltf_data* sourceData = asset->mSourceAsset->hierarchy;
-    const cgltf_node* nodes = sourceData->nodes;
-    const size_t nodeCount = sourceData->nodes_count;
-
     TransformManager& tm = *transformManager;
     TrsTransformManager& trs = *trsTransformManager;
-
-    // Open transform transaction to batch updates
     tm.openLocalTransformTransaction();
-
-    // Reset all node transforms to their original values from the glTF file
-    for (size_t i = 0; i < nodeCount; ++i) {
-        // Get entity from nodeMap using index
-        if (i >= instance->mNodeMap.size()) continue;
-
-        Entity entity = instance->mNodeMap[i];
-        if (!entity) continue;
-
-        const cgltf_node& sourceNode = nodes[i];
-
-        auto trsNode = trs.getInstance(entity);
+    // Restoring just the visible matrix leaves stale components for the next partial channel.
+    for (auto const& pose : asset->mBindTransforms) {
+        Entity const entity = instance->mNodeMap[pose.node];
+        auto const trsNode = trs.getInstance(entity);
         if (!trsNode) {
-            continue;  // Skip nodes that don't have TRS component
+            continue;
         }
+        trs.setTranslation(trsNode, pose.translation);
+        trs.setRotation(trsNode, pose.rotation);
+        trs.setScale(trsNode, pose.scale);
 
-        // Read original TRS values from cgltf_node
-        float3 translation{0.0f};
-        quatf rotation{1.0f, 0.0f, 0.0f, 0.0f};  // Identity quaternion
-        float3 scale{1.0f};
-
-        if (sourceNode.has_translation) {
-            translation = float3{
-                sourceNode.translation[0],
-                sourceNode.translation[1],
-                sourceNode.translation[2]
-            };
-        }
-
-        if (sourceNode.has_rotation) {
-            rotation = quatf{
-                sourceNode.rotation[3],  // w (real part)
-                sourceNode.rotation[0],  // x
-                sourceNode.rotation[1],  // y
-                sourceNode.rotation[2]   // z
-            };
-        }
-
-        if (sourceNode.has_scale) {
-            scale = float3{
-                sourceNode.scale[0],
-                sourceNode.scale[1],
-                sourceNode.scale[2]
-            };
-        }
-
-        // Reset TrsTransformManager to bind pose
-        trs.setTranslation(trsNode, translation);
-        trs.setRotation(trsNode, rotation);
-        trs.setScale(trsNode, scale);
-
-        // Sync TRS → TransformManager (same as applyAnimation line 772)
         auto node = tm.getInstance(entity);
         if (node) {
             tm.setTransform(node, trs.getTransform(trsNode));
@@ -949,11 +967,14 @@ bool AnimatorImpl::resetToBindPose(FFilamentInstance* instance) {
 }
 
 void AnimatorImpl::updateBoneMatrices(FFilamentInstance* instance) {
-    assert_invariant(instance->mSkins.size() == asset->mSkins.size());
     size_t skinIndex = 0;
     for (const auto& skin : instance->mSkins) {
+        if (UTILS_UNLIKELY(skinIndex >= asset->mSkins.size())) {
+            break;
+        }
         const auto& assetSkin = asset->mSkins[skinIndex++];
-        size_t njoints = skin.joints.size();
+        size_t const njoints = skin.joints.size();
+        size_t const safeJoints = std::min<size_t>(njoints, assetSkin.inverseBindMatrices.size());
         boneMatrices.resize(njoints);
         for (Entity entity : skin.targets) {
             auto renderable = renderableManager->getInstance(entity);
@@ -965,7 +986,7 @@ void AnimatorImpl::updateBoneMatrices(FFilamentInstance* instance) {
             if (xformable) {
                 inverseGlobalTransform = inverse(transformManager->getWorldTransformAccurate(xformable));
             }
-            for (size_t boneIndex = 0; boneIndex < njoints; ++boneIndex) {
+            for (size_t boneIndex = 0; boneIndex < safeJoints; ++boneIndex) {
                 const auto& joint = skin.joints[boneIndex];
                 const mat4f& inverseBindMatrix = assetSkin.inverseBindMatrices[boneIndex];
                 TransformManager::Instance jointInstance = transformManager->getInstance(joint);
@@ -973,6 +994,9 @@ void AnimatorImpl::updateBoneMatrices(FFilamentInstance* instance) {
                 boneMatrices[boneIndex] =
                         mat4f{ inverseGlobalTransform * globalJointTransform } *
                         inverseBindMatrix;
+            }
+            for (size_t boneIndex = safeJoints; boneIndex < njoints; ++boneIndex) {
+                boneMatrices[boneIndex] = mat4f{};
             }
             renderableManager->setBones(renderable, boneMatrices.data(), boneMatrices.size());
         }
@@ -1440,252 +1464,159 @@ void AnimatorImpl::evictLRU(size_t count) {
     DLOG(INFO) << "Evicted " << actualEvict << " animations (LRU)";
 }
 
-/**
- * 空间管理（方案A：拒绝超限源）
- */
-bool AnimatorImpl::handleSpaceManagement(const std::string& sourceId, size_t animCount) {
-    size_t currentSize = mAnimationCache.size();
-    size_t requiredSpace = currentSize + animCount;
-
-    if (requiredSpace <= mMaxCacheSize) {
-        // 空间充足，无需淘汰
-        return true;
-    }
-
-    // ========================================
-    // 场景 A：超限源 → 拒绝加载（方案A）
-    // ========================================
-    if (animCount > mMaxCacheSize) {
-        slog.e << "Failed to load source '" << sourceId << "': "
-               << "animation count (" << animCount << ") exceeds cache size ("
-               << mMaxCacheSize << ")" << io::endl;
-        slog.e << "Please unload other sources or increase cache size." << io::endl;
-
-        return false;  // ❌ 拒绝加载
-    }
-
-    // ========================================
-    // 场景 B：正常情况（LRU 淘汰）
-    // ========================================
-    size_t needEvict = requiredSpace - mMaxCacheSize;
-    DLOG(INFO) << "Need to evict " << needEvict << " animations before loading source '"
-               << sourceId << "'";
-
-    evictLRU(needEvict);
-
-    // 验证淘汰是否成功
-    if (mAnimationCache.size() + animCount > mMaxCacheSize) {
-        slog.w << "Warning: eviction may be insufficient, cache might exceed limit" << io::endl;
-    }
-
-    return true;  // ✅ 可以加载
-}
-
-/**
- * 清空所有外部动画缓存
- */
-void AnimatorImpl::clearAnimationCache() {
-    size_t count = mAnimationCache.size();
-
+void AnimatorImpl::clearAnimationCache() noexcept {
     mAnimationCache.clear();
     mSourceIndex.clear();
     mAnimNameIndex.clear();
-
-    DLOG(INFO) << "Cleared animation cache (" << count << " animations)";
 }
 
-/**
- * 卸载整个源的所有动画
- */
-void AnimatorImpl::unloadAnimationsFromSource(const std::string& sourceId) {
-    auto it = mSourceIndex.find(sourceId);
-    if (it == mSourceIndex.end()) {
-        slog.w << "Source '" << sourceId << "' not found in cache" << io::endl;
-        return;
-    }
-
-    // 获取该源的所有动画
-    const std::vector<std::string>& fullNames = it->second;
-    size_t count = fullNames.size();
-
-    // 逐个移除（需要拷贝，因为 removeAnimation 会修改 mSourceIndex）
-    std::vector<std::string> fullNamesCopy = fullNames;
-    for (const auto& fullName : fullNamesCopy) {
-        removeAnimation(fullName);
-    }
-
-    DLOG(INFO) << "Unloaded " << count << " animations from source '" << sourceId << "'";
+void AnimatorImpl::unloadAnimationsFromSource(std::string_view sourceId) noexcept {
+    // No temporary strings, logging, or index copies on the teardown path. The source
+    // count is bounded by the clip cache; C++17 unordered_map lacks heterogeneous lookup.
+    auto it = std::find_if(mSourceIndex.begin(), mSourceIndex.end(),
+            [sourceId](auto const& item) { return item.first == sourceId; });
+    if (it == mSourceIndex.end()) return;
+    auto names = std::move(it->second);
+    mSourceIndex.erase(it);
+    for (auto const& name : names) removeAnimation(name);
 }
 
-/**
- * 从动画源加载所有动画
- *
- * @param sourceId 动画源标识符（如 "chest_basic"，格式无关）
- * @param asset 动画资产（转换后可立即释放）
- * @return 成功加载的动画数量
- */
-size_t AnimatorImpl::loadAnimationsFromSource(const std::string& sourceId, AnimationAsset* asset) {
-    // ========================================
-    // 1. 验证输入
-    // ========================================
-    if (!asset || sourceId.empty()) {
-        slog.e << "Invalid arguments: asset=" << (void*)asset
-               << ", sourceId=" << sourceId << io::endl;
-        return 0;
-    }
+size_t AnimatorImpl::loadAnimationsFromSource(const std::string& sourceId, AnimationAsset* asset,
+        std::vector<Animator::ChannelIssue>* issues) {
+    using Reason = Animator::ChannelIssue::Reason;
+    if (!asset || sourceId.empty()) return 0;
+    size_t const count = asset->getAnimationCount();
+    if (!count || count > mMaxCacheSize) return 0;
 
-    size_t animCount = asset->getAnimationCount();
-    if (animCount == 0) {
-        slog.w << "Source '" << sourceId << "' contains no animations" << io::endl;
-        return 0;
-    }
-
-    // ========================================
-    // 2. 如果 sourceId 已存在，先卸载（替换模式）
-    // ========================================
-    if (mSourceIndex.count(sourceId)) {
-        DLOG(INFO) << "Source '" << sourceId << "' already loaded, replacing...";
-        unloadAnimationsFromSource(sourceId);
-    }
-
-    // ========================================
-    // 3. 空间检查与淘汰
-    // ========================================
-    if (!handleSpaceManagement(sourceId, animCount)) {
-        // 超限源，拒绝加载
-        return 0;
-    }
-
-    // ========================================
-    // 4. 构建 AnimationBinding（骨架映射）
-    // ========================================
-    // Use factory methods: createForInstance() or createForAsset()
-    // - If this Animator belongs to a FilamentInstance, use createForInstance()
-    //   (instance provides entities, owner asset provides names)
-    // - Otherwise use createForAsset() (asset provides both entities and names)
-    auto binding = this->instance
-        ? AnimationBinding::createForInstance(asset, this->instance, this->asset->mEngine)
-        : AnimationBinding::createForAsset(asset, this->asset, this->asset->mEngine);
-
-    if (!binding->buildMapping()) {
-        slog.e << "Failed to build mapping for source '" << sourceId
-               << "': match rate too low" << io::endl;
-        return 0;
-    }
-
-    float matchRate = binding->getMatchRate();
-    const auto& nodeToEntityMap = binding->getNodeToEntityMap();
-    const auto& unmatchedBones = binding->getUnmatchedBones();
-
-    slog.i << "AnimationBinding stats for source '" << sourceId << "': "
-           << "match rate=" << (matchRate * 100.0f) << "%, "
-           << "mapped bones=" << nodeToEntityMap.size()
-           << ", eligible named nodes=" << binding->getEligibleNodeCount()
-           << io::endl;
-
-    if (!unmatchedBones.empty()) {
-        slog.w << "Unmatched bones (" << unmatchedBones.size() << "):" << io::endl;
-        size_t printed = 0;
-        for (const auto& bone : unmatchedBones) {
-            if (printed >= 10) {
-                slog.w << "  ... (" << (unmatchedBones.size() - printed)
-                       << " more)" << io::endl;
-                break;
-            }
-            slog.w << "  - " << bone << io::endl;
-            printed++;
+    auto binding = instance
+            ? AnimationBinding::createForInstance(asset, instance, this->asset->mEngine)
+            : AnimationBinding::createForAsset(asset, this->asset, this->asset->mEngine);
+    if (!binding) return 0;
+    bool valid = binding->buildMapping();
+    auto const& mapped = binding->getNodeToEntityMap();
+    std::unordered_set<std::string_view> names, duplicateNames;
+    for (auto const& node : asset->nodes) {
+        if (!node.name.empty() && !names.insert(node.name).second) {
+            duplicateNames.insert(node.name);
         }
     }
 
-    // ========================================
-    // 5. 转换并缓存所有动画
-    // ========================================
-    size_t loadedCount = 0;
+    // Prepare the entire source and index changes before evicting or replacing any live clip.
+    // Channel pointers reference their own sampler buffers; never copy an Animation.
+    decltype(mAnimationCache) next;
+    decltype(mSourceIndex) sources;
+    decltype(mAnimNameIndex) index;
+    uint64_t order = mAccessCounter;
+    for (size_t i = 0; i < count; ++i) {
+        auto const& src = asset->getAnimation(i);
+        CachedAnimation clip;
+        clip.sourceId = sourceId;
+        clip.animName = src.name.empty() ? ("anim_" + std::to_string(i)) : src.name;
+        clip.fullName = sourceId + ":" + clip.animName;
+        clip.accessOrder = ++order;
+        convertAnimation(src, clip.animation);
 
-    for (size_t i = 0; i < animCount; i++) {
-        const AnimationAsset::Animation& srcAnim = asset->getAnimation(i);
-
-        // 转换动画（复用现有逻辑）
-        Animation convertedAnim;
-        convertAnimation(srcAnim, convertedAnim);
-
-        // ========================================
-        // 6. 重建 channels（使用 AnimationBinding 映射）
-        // ========================================
-        const Sampler* samplers = convertedAnim.samplers.data();
-
-        for (const auto& srcChannel : srcAnim.channels) {
-            int nodeIndex = srcChannel.targetNodeIndex;
-
-            // 使用 nodeToEntityMap 将节点索引转换为实体
-            auto it = nodeToEntityMap.find(nodeIndex);
-            if (it == nodeToEntityMap.end()) {
-                // 跳过未映射的骨骼（正常情况，AnimationBinding 允许 10% 不匹配）
+        std::map<std::pair<int, AnimationPathType>, size_t> writers;
+        for (auto const& channel : src.channels) {
+            ++writers[{channel.targetNodeIndex, channel.path}];
+        }
+        for (size_t j = 0; j < src.channels.size(); ++j) {
+            auto const& input = src.channels[j];
+            int const node = input.targetNodeIndex;
+            auto const target = mapped.find(node);
+            auto skip = [&](Reason reason) {
+                if (issues) issues->push_back({i, j, reason});
+            };
+            if (node < 0 || size_t(node) >= asset->nodes.size() || input.samplerIndex < 0 ||
+                    size_t(input.samplerIndex) >= clip.animation.samplers.size()) {
+                skip(Reason::MissingTarget);
                 continue;
             }
-
-            Channel dstChannel;
-            dstChannel.targetEntity = it->second;
-            dstChannel.sourceData = samplers + srcChannel.samplerIndex;
-
-            // 转换路径类型
-            switch (srcChannel.path) {
-                case AnimationPathType::TRANSLATION:
-                    dstChannel.transformType = Channel::TRANSLATION;
-                    break;
-                case AnimationPathType::ROTATION:
-                    dstChannel.transformType = Channel::ROTATION;
-                    break;
-                case AnimationPathType::SCALE:
-                    dstChannel.transformType = Channel::SCALE;
-                    break;
-                case AnimationPathType::WEIGHTS:
-                    dstChannel.transformType = Channel::WEIGHTS;
-                    break;
+            if (duplicateNames.count(asset->nodes[node].name)) {
+                skip(Reason::DuplicateSource);
+                continue;
             }
-
-            convertedAnim.channels.push_back(dstChannel);
+            if (writers.at({node, input.path}) > 1) {
+                skip(Reason::DuplicateChannel);
+                continue;
+            }
+            if (target == mapped.end()) {
+                skip(binding->isAmbiguousTarget(node) ? Reason::AmbiguousTarget :
+                        Reason::MissingTarget);
+                continue;
+            }
+            Channel channel{};
+            channel.targetEntity = target->second;
+            channel.sourceData = &clip.animation.samplers[input.samplerIndex];
+            switch (input.path) {
+                case AnimationPathType::TRANSLATION: channel.transformType = Channel::TRANSLATION; break;
+                case AnimationPathType::ROTATION: channel.transformType = Channel::ROTATION; break;
+                case AnimationPathType::SCALE: channel.transformType = Channel::SCALE; break;
+                case AnimationPathType::WEIGHTS: {
+                    auto const recipient = renderableManager->getInstance(channel.targetEntity);
+                    auto const& sampler = *channel.sourceData;
+                    auto const records = sampler.interpolation == Sampler::CUBIC ? 3u : 1u;
+                    if (!recipient || !sampler.inputCount ||
+                            sampler.values.size() / sampler.inputCount / records !=
+                                    renderableManager->getMorphTargetCount(recipient)) {
+                        skip(Reason::MissingTarget);
+                        continue;
+                    }
+                    channel.transformType = Channel::WEIGHTS;
+                    break;
+                }
+            }
+            clip.animation.channels.push_back(channel);
         }
-
-        // ========================================
-        // 7. 创建缓存条目并插入（使用移动语义）
-        // ========================================
-        CachedAnimation cached;
-        cached.sourceId = sourceId;
-        cached.animName = srcAnim.name.empty() ? ("anim_" + std::to_string(i)) : srcAnim.name;
-        cached.fullName = sourceId + ":" + cached.animName;
-        cached.accessOrder = ++mAccessCounter;  // 初始访问顺序
-
-        // ⚠️ 关键：使用移动语义（防止 Channel::sourceData 指针悬挂）
-        cached.animation = std::move(convertedAnim);
-
-        // ⚠️ 重要：在移动前保存字符串（否则移动后为空）
-        std::string fullName = cached.fullName;
-        std::string animName = cached.animName;
-
-        // 在移动前保存日志信息
-        size_t channelCount = cached.animation.channels.size();
-        float duration = cached.animation.duration;
-
-        // 插入主缓存（使用移动语义）
-        mAnimationCache[fullName] = std::move(cached);
-
-        // 维护 Source 索引
-        mSourceIndex[sourceId].push_back(fullName);
-
-        // 维护名称索引
-        mAnimNameIndex[animName].push_back(fullName);
-
-        loadedCount++;
-
-        slog.i << "Loaded animation '" << animName << "' from source '" << sourceId << "' "
-               << "(" << channelCount << " channels, "
-               << "duration=" << duration << "s)" << io::endl;
+        auto const collision = mAnimationCache.find(clip.fullName);
+        if (clip.animation.channels.empty() || (collision != mAnimationCache.end() &&
+                collision->second.sourceId != sourceId)) {
+            valid = false;
+        }
+        sources[sourceId].push_back(clip.fullName);
+        index[clip.animName].push_back(clip.fullName);
+        if (!next.try_emplace(clip.fullName, std::move(clip)).second) valid = false;
     }
+    if (!valid) return 0;
 
-    slog.i << "Loaded " << loadedCount << " animations from source '" << sourceId << "'" << io::endl;
-
-    return loadedCount;
+    // Reserve slots for survivors before the no-throw commit. Keep the most recently used
+    // clips, preserving lookup order for sources that share an animation name.
+    std::vector<CachedAnimation*> keep;
+    for (auto& [key, clip] : mAnimationCache) {
+        if (clip.sourceId != sourceId) keep.push_back(&clip);
+    }
+    std::sort(keep.begin(), keep.end(), [](auto* a, auto* b) {
+        return a->accessOrder > b->accessOrder;
+    });
+    if (keep.size() > mMaxCacheSize - count) keep.resize(mMaxCacheSize - count);
+    std::vector<CachedAnimation*> slots;
+    slots.reserve(keep.size());
+    for (auto* clip : keep) slots.push_back(&next.try_emplace(clip->fullName).first->second);
+    for (auto const& [source, keys] : mSourceIndex) {
+        if (source == sourceId) continue;
+        for (auto const& key : keys) {
+            if (next.count(key)) sources[source].push_back(key);
+        }
+    }
+    for (auto const& [name, keys] : mAnimNameIndex) {
+        std::vector<std::string> retained;
+        for (auto const& key : keys) {
+            if (next.count(key) && mAnimationCache.at(key).sourceId != sourceId) {
+                retained.push_back(key);
+            }
+        }
+        if (!retained.empty()) {
+            auto& current = index[name];
+            current.insert(current.begin(), retained.begin(), retained.end());
+        }
+    }
+    static_assert(std::is_nothrow_move_assignable_v<CachedAnimation>);
+    for (size_t i = 0; i < keep.size(); ++i) *slots[i] = std::move(*keep[i]);
+    mAnimationCache.swap(next);
+    mSourceIndex.swap(sources);
+    mAnimNameIndex.swap(index);
+    mAccessCounter = order;
+    return count;
 }
 
 // ========================================
@@ -1695,6 +1626,59 @@ size_t AnimatorImpl::loadAnimationsFromSource(const std::string& sourceId, Anima
 /**
  * 精确播放：使用 sourceId 和 animName 播放动画
  */
+// Embedded and cached external clips must resolve the same indices, including sorted samplers.
+static void sampleAnimation(AnimatorImpl& impl, const Animation& anim, float time) {
+    if (anim.duration > 0 && time != anim.duration) {
+        time = fmod(time, anim.duration);
+    }
+    impl.transformManager->openLocalTransformTransaction();
+    for (const auto& channel : anim.channels) {
+        const Sampler* sampler = channel.sourceData;
+        const TimeValues& times = sampler->times;
+        if (times.empty()) continue;
+
+        // Find the first keyframe after the given time, or the keyframe that matches it exactly.
+        TimeValues::const_iterator iter = std::lower_bound(times.begin(), times.end(), time);
+
+        // Compute the interpolant (between 0 and 1) and determine the keyframe pair.
+        float t = 0.0f;
+        float deltaTime = 0.0f;
+        size_t nextIndex;
+        size_t prevIndex;
+        if (iter == times.end()) {
+            nextIndex = times.size() - 1;
+            prevIndex = nextIndex;
+        } else if (iter == times.begin() || *iter == time) {
+            // Exact keys belong to the new interval, including the last STEP
+            // key. A single-key channel holds its only value at every time.
+            nextIndex = static_cast<size_t>(iter - times.begin());
+            prevIndex = nextIndex;
+        } else {
+            const size_t pos = static_cast<size_t>(iter - times.begin());
+            nextIndex = pos;
+            prevIndex = pos - 1;
+            const float nextTime = times[nextIndex];
+            const float prevTime = times[prevIndex];
+            deltaTime = nextTime - prevTime;
+            assert(deltaTime >= 0);
+            if (deltaTime > 0) {
+                t = (time - prevTime) / deltaTime;
+            }
+        }
+        if (UTILS_UNLIKELY(!sampler->indices.empty())) {
+            nextIndex = sampler->indices[nextIndex];
+            prevIndex = sampler->indices[prevIndex];
+        }
+
+        if (sampler->interpolation == Sampler::STEP) {
+            t = 0.0f;
+        }
+
+        impl.applyAnimation(channel, t, deltaTime, prevIndex, nextIndex);
+    }
+    impl.transformManager->commitLocalTransformTransaction();
+}
+
 bool AnimatorImpl::applyAnimation(const std::string& sourceId, const std::string& animName, float time) const {
     std::string fullName = sourceId + ":" + animName;
 
@@ -1709,50 +1693,7 @@ bool AnimatorImpl::applyAnimation(const std::string& sourceId, const std::string
     mCacheHitCount++;
 
     const Animation& anim = it->second.animation;
-    time = time == anim.duration ? time : fmod(time, anim.duration);
-
-    TransformManager& tm = *this->transformManager;
-    tm.openLocalTransformTransaction();
-
-    for (const auto& channel : anim.channels) {
-        const Sampler* sampler = channel.sourceData;
-        if (sampler->times.size() < 2) {
-            continue;
-        }
-
-        const TimeValues& times = sampler->times;
-        TimeValues::const_iterator iter = times.lower_bound(time);
-
-        // Compute interpolant and keyframe indices
-        float t = 0.0f;
-        size_t nextIndex, prevIndex;
-        if (iter == times.end()) {
-            nextIndex = times.size() - 1;
-            prevIndex = nextIndex;
-        } else if (iter == times.begin()) {
-            nextIndex = 0;
-            prevIndex = 0;
-        } else {
-            TimeValues::const_iterator prev = iter; --prev;
-            nextIndex = iter->second;
-            prevIndex = prev->second;
-            const float nextTime = iter->first;
-            const float prevTime = prev->first;
-            float deltaTime = nextTime - prevTime;
-            assert(deltaTime >= 0);
-            if (deltaTime > 0) {
-                t = (time - prevTime) / deltaTime;
-            }
-        }
-
-        if (sampler->interpolation == Sampler::STEP) {
-            t = 0.0f;
-        }
-
-        const_cast<AnimatorImpl*>(this)->applyAnimation(channel, t, prevIndex, nextIndex);
-    }
-
-    tm.commitLocalTransformTransaction();
+    sampleAnimation(*const_cast<AnimatorImpl*>(this), anim, time);
     return true;
 }
 
@@ -1776,49 +1717,7 @@ bool AnimatorImpl::applyAnimationByName(const std::string& animName, float time)
             mCacheHitCount++;
 
             const Animation& anim = cachedIt->second.animation;
-            time = time == anim.duration ? time : fmod(time, anim.duration);
-            TransformManager& tm = *this->transformManager;
-            tm.openLocalTransformTransaction();
-
-            for (const auto& channel : anim.channels) {
-                const Sampler* sampler = channel.sourceData;
-                if (sampler->times.size() < 2) {
-                    continue;
-                }
-
-                const TimeValues& times = sampler->times;
-                TimeValues::const_iterator iter = times.lower_bound(time);
-
-                // Compute interpolant and keyframe indices
-                float t = 0.0f;
-                size_t nextIndex, prevIndex;
-                if (iter == times.end()) {
-                    nextIndex = times.size() - 1;
-                    prevIndex = nextIndex;
-                } else if (iter == times.begin()) {
-                    nextIndex = 0;
-                    prevIndex = 0;
-                } else {
-                    TimeValues::const_iterator prev = iter; --prev;
-                    nextIndex = iter->second;
-                    prevIndex = prev->second;
-                    const float nextTime = iter->first;
-                    const float prevTime = prev->first;
-                    float deltaTime = nextTime - prevTime;
-                    assert(deltaTime >= 0);
-                    if (deltaTime > 0) {
-                        t = (time - prevTime) / deltaTime;
-                    }
-                }
-
-                if (sampler->interpolation == Sampler::STEP) {
-                    t = 0.0f;
-                }
-
-                const_cast<AnimatorImpl*>(this)->applyAnimation(channel, t, prevIndex, nextIndex);
-            }
-
-            tm.commitLocalTransformTransaction();
+            sampleAnimation(*const_cast<AnimatorImpl*>(this), anim, time);
             return true;
         }
         return false;
@@ -1849,49 +1748,7 @@ bool AnimatorImpl::applyAnimationByName(const std::string& animName, float time)
     mCacheHitCount++;
 
     const Animation& anim = cachedIt->second.animation;
-    time = time == anim.duration ? time : fmod(time, anim.duration);
-    TransformManager& tm = *this->transformManager;
-    tm.openLocalTransformTransaction();
-
-    for (const auto& channel : anim.channels) {
-        const Sampler* sampler = channel.sourceData;
-        if (sampler->times.size() < 2) {
-            continue;
-        }
-
-        const TimeValues& times = sampler->times;
-        TimeValues::const_iterator iter = times.lower_bound(time);
-
-        // Compute interpolant and keyframe indices
-        float t = 0.0f;
-        size_t nextIndex, prevIndex;
-        if (iter == times.end()) {
-            nextIndex = times.size() - 1;
-            prevIndex = nextIndex;
-        } else if (iter == times.begin()) {
-            nextIndex = 0;
-            prevIndex = 0;
-        } else {
-            TimeValues::const_iterator prev = iter; --prev;
-            nextIndex = iter->second;
-            prevIndex = prev->second;
-            const float nextTime = iter->first;
-            const float prevTime = prev->first;
-            float deltaTime = nextTime - prevTime;
-            assert(deltaTime >= 0);
-            if (deltaTime > 0) {
-                t = (time - prevTime) / deltaTime;
-            }
-        }
-
-        if (sampler->interpolation == Sampler::STEP) {
-            t = 0.0f;
-        }
-
-        const_cast<AnimatorImpl*>(this)->applyAnimation(channel, t, prevIndex, nextIndex);
-    }
-
-    tm.commitLocalTransformTransaction();
+    sampleAnimation(*const_cast<AnimatorImpl*>(this), anim, time);
     return true;
 }
 
@@ -2015,57 +1872,7 @@ void Animator::applyAnimation(size_t animationIndex, float time) const {
     const Animation& anim = mImpl->animations[animationIndex];
 
     // Time wrapping: loop animation if time exceeds duration (from gltfio)
-    time = time == anim.duration ? time : fmod(time, anim.duration);
-
-    // Open transform transaction for atomic updates (from gltfio)
-    TransformManager& transformManager = *mImpl->transformManager;
-    transformManager.openLocalTransformTransaction();
-
-    for (const auto& channel : anim.channels) {
-        const Sampler* sampler = channel.sourceData;
-
-        // Skip samplers with insufficient keyframes (from gltfio)
-        if (sampler->times.size() < 2) {
-            continue;
-        }
-
-        const TimeValues& times = sampler->times;
-
-        // Find the first keyframe after the given time, or the keyframe that matches it exactly
-        TimeValues::const_iterator iter = times.lower_bound(time);
-
-        // Compute the interpolant (between 0 and 1) and determine the keyframe pair
-        float t = 0.0f;
-        size_t nextIndex;
-        size_t prevIndex;
-        if (iter == times.end()) {
-            nextIndex = times.size() - 1;
-            prevIndex = nextIndex;
-        } else if (iter == times.begin()) {
-            nextIndex = 0;
-            prevIndex = 0;
-        } else {
-            TimeValues::const_iterator prev = iter; --prev;
-            nextIndex = iter->second;
-            prevIndex = prev->second;
-            const float nextTime = iter->first;
-            const float prevTime = prev->first;
-            float deltaTime = nextTime - prevTime;
-            assert(deltaTime >= 0);
-            if (deltaTime > 0) {
-                t = (time - prevTime) / deltaTime;
-            }
-        }
-
-        if (sampler->interpolation == Sampler::STEP) {
-            t = 0.0f;
-        }
-
-        const_cast<AnimatorImpl*>(mImpl)->applyAnimation(channel, t, prevIndex, nextIndex);
-    }
-
-    // Commit transform transaction (from gltfio)
-    transformManager.commitLocalTransformTransaction();
+    sampleAnimation(*mImpl, anim, time);
 }
 
 size_t Animator::getAnimationCount() const {

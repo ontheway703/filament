@@ -86,7 +86,12 @@ GLMemoryMappedBuffer::GLMemoryMappedBuffer(OpenGLState& gls, HandleAllocatorGL& 
 
         gls.bindBuffer(bo->gl.binding, bo->gl.id);
 
-        addr = glMapBufferRange(bo->gl.binding, GLsizeiptr(offset), GLsizeiptr(size), gl_access);
+        // With the bug flag set the address stays null: copy() then writes each range with
+        // glBufferSubData and unmap() has nothing to do.
+        if (!gls.bugs.disable_map_buffer_for_updates) {
+            addr = glMapBufferRange(bo->gl.binding, GLsizeiptr(offset), GLsizeiptr(size),
+                    gl_access);
+        }
 
         CHECK_GL_ERROR();
 #   endif
@@ -115,8 +120,8 @@ void GLMemoryMappedBuffer::unmap(OpenGLState& gls, HandleAllocatorGL& handleAllo
     }
 
 #ifndef FILAMENT_SILENCE_NOT_SUPPORTED_BY_ES2
-    gls.bindBuffer(gl.binding, gl.id);
 #   if !defined(__EMSCRIPTEN__)
+        gls.bindBuffer(gl.binding, gl.id);
         // don't unmap if we don't have a mapping or it didn't work
         if (UTILS_LIKELY(gl.vaddr)) {
             if (UTILS_UNLIKELY(glUnmapBuffer(gl.binding) == GL_FALSE)) {

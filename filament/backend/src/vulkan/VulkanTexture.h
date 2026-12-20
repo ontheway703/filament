@@ -21,6 +21,7 @@
 #include "VulkanCommands.h"
 #include "VulkanConstants.h"
 #include "VulkanMemory.h"
+#include "VulkanSmallImagePool.h"
 #include "VulkanStagePool.h"
 
 #include "vulkan/memory/Resource.h"
@@ -36,7 +37,7 @@ namespace filament::backend {
 
 struct VulkanTexture;
 
-struct VulkanStream : public HwStream, fvkmemory::Resource {
+struct VulkanStream : public HwStream, fvkmemory::ThreadSafeResource {
 
     //-- These methods are only called from the frontend
     void acquire(const AcquiredImage& image) {
@@ -54,13 +55,11 @@ struct VulkanStream : public HwStream, fvkmemory::Resource {
     const AcquiredImage& getAcquired() const { return user_thread.mAcquired; }
 
     //-- These methods are only called from the backend thread
-    fvkmemory::resource_ptr<VulkanTexture> getTexture(void* ahb) {
-        if (auto itr = mTextures.find(ahb); itr != mTextures.end()) {
-            return itr->second;
-        }
-        return {};
-    }
-    void pushImage(void* ahb, fvkmemory::resource_ptr<VulkanTexture> tex) { mTextures[ahb] = tex; }
+    // destroyStream() is a deferred command, but updateStreams() records its work from the
+    // frontend. This means a command can be recorded for a stream that has already been destroyed
+    // by the time the command executes. This marker lets such commands detect that case.
+    void markDestroyed() { backend_thread.mDestroyed = true; }
+    bool isDestroyed() const { return backend_thread.mDestroyed; }
 
 private:
     // These are only called from the frontend
@@ -69,13 +68,15 @@ private:
         AcquiredImage mPrevious;
     } user_thread;
 
-    // #TODO b/442937292
-    std::unordered_map<void*, fvkmemory::resource_ptr<VulkanTexture>> mTextures;
+    // These are only touched from the backend thread
+    struct {
+        bool mDestroyed = false;
+    } backend_thread;
 };
 
 struct VulkanTextureState : public fvkmemory::Resource {
     VulkanTextureState(VulkanStagePool& stagePool, VulkanCommands* commands, VmaAllocator allocator,
-            VkDevice device, VkImage image, VkDeviceMemory deviceMemory,
+            VkDevice device, VkImage image, VkDeviceMemory deviceMemory, VmaAllocation allocation,
             VkDeviceMemory stagingMemory, VkBuffer stagingBuffer, Platform::ExternalImageHandle ahBuffer,
             VkFormat format, VkImageViewType viewType, uint8_t levels, uint8_t layerCount,
             VkSamplerYcbcrConversion ycbcrConversion, VkImageUsageFlags usage, bool isProtected);
@@ -116,7 +117,13 @@ private:
     fvkmemory::resource_ptr<VulkanStream> mStream;
 
     VkImage const mTextureImage;
+
+    // At most one of these is set, and it means this texture owns the image:
+    //  - mTextureImageMemory: memory handed over with an internally created image.
+    //  - mTextureImageAllocation: memory allocated through VMA (user-facing textures).
+    // If neither is set, the image is owned elsewhere (e.g. swapchain images).
     VkDeviceMemory const mTextureImageMemory;
+    VmaAllocation const mTextureImageAllocation;
     VkFormat const mVkFormat;
     VkImageViewType const mViewType;
     VkImageSubresourceRange const mFullViewRange;
@@ -166,7 +173,7 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
             VmaAllocator allocator, fvkmemory::ResourceManager* resourceManager,
             VulkanCommands* commands, SamplerType target, uint8_t levels, TextureFormat tformat,
             uint8_t samples, uint32_t w, uint32_t h, uint32_t depth, TextureUsage tusage,
-            VulkanStagePool& stagePool);
+            VulkanStagePool& stagePool, VulkanSmallImagePool const& smallImagePool);
 
     // Specialized constructor for internally created textures (e.g. from a swap chain)
     VulkanTexture(VulkanContext const& context, VkDevice device, VmaAllocator allocator,
@@ -271,6 +278,8 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
         return mState->mSoftwareYUVStaging.ahbuffer;
     }
 
+    bool isExternallySampled() const { return mState->mYcbcr.conversion != VK_NULL_HANDLE; }
+
     bool transitionLayout(VulkanCommandBuffer* commands, VkImageSubresourceRange const& range,
             VulkanLayout newLayout);
 
@@ -295,6 +304,8 @@ struct VulkanTexture : public HwTexture, fvkmemory::Resource {
     // conversion per-frame. This implies that we need to invalidate the view cache when that
     // happens.
     void setYcbcrConversion(VkSamplerYcbcrConversion conversion);
+
+    VkSamplerYcbcrConversion getYcbcrConversion() const { return mState->mYcbcr.conversion; }
 
 #if FVK_ENABLED(FVK_DEBUG_TEXTURE)
     void print() const;

@@ -2,13 +2,14 @@
 
 #include "Settings_generated.h"
 
+#include "jsonParseUtils.h"
+
 #include <filament/Options.h>
+
 #include <utils/Log.h>
 
-#include <ostream>
 #include <cstring>
-
-#include "jsonParseUtils.h"
+#include <ostream>
 
 using namespace utils;
 
@@ -33,18 +34,6 @@ std::ostream& writeJson(std::ostream& oss, const float* v, int count) {
     return oss;
 }
 
-std::ostream& operator<<(std::ostream& out, math::float2 v) {
-    return writeJson(out, v.v, 2);
-}
-
-std::ostream& operator<<(std::ostream& out, math::float3 v) {
-    return writeJson(out, v.v, 3);
-}
-
-std::ostream& operator<<(std::ostream& out, math::float4 v) {
-    return writeJson(out, v.v, 4);
-}
-
 std::ostream& writeJson(std::ostream& oss, const double* v, int count) {
     oss << "[";
     for (int i = 0; i < count; i++) {
@@ -57,6 +46,18 @@ std::ostream& writeJson(std::ostream& oss, const double* v, int count) {
     return oss;
 }
 
+std::ostream& operator<<(std::ostream& out, math::float2 v) {
+    return writeJson(out, v.v, 2);
+}
+
+std::ostream& operator<<(std::ostream& out, math::float3 v) {
+    return writeJson(out, v.v, 3);
+}
+
+std::ostream& operator<<(std::ostream& out, math::float4 v) {
+    return writeJson(out, v.v, 4);
+}
+
 std::ostream& operator<<(std::ostream& out, math::double4 v) {
     return writeJson(out, v.v, 4);
 }
@@ -64,6 +65,12 @@ std::ostream& operator<<(std::ostream& out, math::double4 v) {
 const char* to_string(bool b) { return b ? "true" : "false"; }
 
 int parse(jsmntok_t const* tokens, int i, const char* jsonChunk, uint8_t* val) {
+    CHECK_TOKTYPE(tokens[i], JSMN_PRIMITIVE);
+    *val = strtol(jsonChunk + tokens[i].start, nullptr, 10);
+    return i + 1;
+}
+
+int parse(jsmntok_t const* tokens, int i, const char* jsonChunk, int8_t* val) {
     CHECK_TOKTYPE(tokens[i], JSMN_PRIMITIVE);
     *val = strtol(jsonChunk + tokens[i].start, nullptr, 10);
     return i + 1;
@@ -280,6 +287,7 @@ std::ostream& operator<<(std::ostream& out, math::double4 v);
 const char* to_string(bool b);
 
 int parse(jsmntok_t const* tokens, int i, const char* jsonChunk, uint8_t* val);
+int parse(jsmntok_t const* tokens, int i, const char* jsonChunk, int8_t* val);
 int parse(jsmntok_t const* tokens, int i, const char* jsonChunk, uint16_t* val);
 int parse(jsmntok_t const* tokens, int i, const char* jsonChunk, uint32_t* val);
 int parse(jsmntok_t const* tokens, int i, const char* jsonChunk, int* val);

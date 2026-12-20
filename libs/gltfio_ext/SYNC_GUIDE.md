@@ -77,14 +77,12 @@ Apply these changes from `gltfio` to `gltfio_ext`:
 
 ### Current Sync Baseline
 
-- Upstream baseline: official Filament tag `v1.75.0` (`0e58877c09afb1aacd09ff640f74d2adcd2a7e80`)
-- Previous upstream baseline: official Filament tag `v1.71.4` (`a0ecdbbeba5f1005bbad0a4c8b2fe6955788cdee`)
-- Fixture source: deterministic generators under `test/fixtures/`, verified by SHA-256
-- Expected host result: 129 tests total, 124 passed, 5 explicitly skipped, 0 failed
+- Upstream release `v1.82.0` at `7784a775b8ccc6ef5c88570c405384dd13924970`
+- Previous upstream release `v1.75.0` at `0e58877c09afb1aacd09ff640f74d2adcd2a7e80`
+- Deterministic fixture generators in `test/fixtures/` with SHA-256 checks
 
-The five skips exercise bone-matrix updates on the NOOP backend. They are not evidence that the
-327- or 512-bone path works on a real GPU; release validation still requires Metal and Android GPU
-smoke tests.
+See the [test inventory](test/README.md#测试概览). The NOOP backend exercises bone
+matrix updates. Validate rendered output separately on the target GPU.
 
 ---
 
@@ -92,17 +90,8 @@ smoke tests.
 
 Before starting synchronization:
 
-- [ ] **Backup current state**: Create a git branch for rollback
-  ```bash
-  git checkout -b pre-sync-backup
-  git checkout animation_cache  # Return to working branch
-  ```
-
-- [ ] **Run baseline tests**: Verify all tests pass before sync
-  ```bash
-  ./libs/gltfio_ext/run_tests.sh
-  # Expected: 129 tests (124 passing + 5 explicitly skipped)
-  ```
+- [ ] Record the current fork commit and upstream tag for rollback. Keep the working tree clean.
+- [ ] Run `./libs/gltfio_ext/run_tests.sh` from the repository root after a Debug build.
 
 - [ ] **Review gltfio changes**: Inspect upstream commits
   ```bash
@@ -126,7 +115,6 @@ Before starting synchronization:
 
 ```bash
 cd /path/to/filament
-git checkout animation_cache
 git checkout -b sync-gltfio-$(date +%Y%m%d)
 ```
 
@@ -297,39 +285,9 @@ mAnimator = new Animator(mAsset, this);  // gltfio_ext enhancement
 
 ### Phase 2: Unit Tests
 
-```bash
-cd out/cmake-debug/libs/gltfio_ext
-./run_tests.sh
-```
-
-**Expected results**:
-```
-========================================
-gltfio_ext 单元测试套件
-========================================
-
-✓ test_animation_asset: 22 tests passed
-✓ test_gltfio_ext: 10 tests passed
-✓ test_asset_loader: 12 tests passed
-✓ test_animation_binding: 9 tests passed
-✓ test_instance_lifecycle: 5 tests passed
-⊘ test_bone_matrices: 5 tests skipped (NOOP backend)
-✓ test_animator_lifecycle: 9 tests passed
-✓ test_animator_playback: 14 tests passed  # Including compatibility tests
-✓ test_animator_cache: 3 tests passed
-✓ test_animator_crossfade: 7 tests passed
-✓ test_animation_cache: 33 tests passed
-
-========================================
-测试总结
-========================================
-总测试数: 129
-通过: 124
-跳过: 5
-失败: 0
-
-所有可执行测试通过！ (5 个测试因环境限制跳过)
-```
+From the repository root, run `./libs/gltfio_ext/run_tests.sh`.
+Compare all executable counts with the [test inventory](test/README.md#测试概览).
+Investigate every missing, failed or skipped test.
 
 ### Phase 3: Compatibility Validation
 
@@ -375,32 +333,9 @@ cd /path/to/filament
 
 If synchronization introduces regressions:
 
-### Quick Rollback
-
-```bash
-# Return to backup branch
-git checkout pre-sync-backup
-
-# Verify tests pass
-cd out/cmake-debug/libs/gltfio_ext
-./run_tests.sh
-
-# Delete failed sync branch
-git branch -D sync-gltfio-20250102
-```
-
-### Partial Rollback (Cherry-pick)
-
-```bash
-# If only specific files are problematic
-git checkout sync-gltfio-20250102
-git checkout pre-sync-backup -- libs/gltfio_ext/src/Animator.cpp
-
-# Rebuild and test
-./build.sh debug
-cd out/cmake-debug/libs/gltfio_ext
-./run_tests.sh
-```
+Keep failed changes on the sync branch for diagnosis. Rebuild the recorded
+baseline in a separate worktree and run the same fixture suite. When a specific
+change is responsible, revert it on the sync branch and repeat validation.
 
 ---
 
@@ -429,7 +364,7 @@ Preserved gltfio_ext features:
 - Multi-instance animator support
 - External animation loading
 
-Tests: 124 passed, 5 explicitly skipped, 0 failed (129 total)
+Tests <passed>, <skipped>, <failed>, <total> on <backend>
 "
 ```
 
