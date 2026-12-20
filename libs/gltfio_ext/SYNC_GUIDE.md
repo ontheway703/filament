@@ -1,441 +1,52 @@
-# gltfio_ext Synchronization Guide
+# Synchronizing gltfio_ext
 
-This document provides step-by-step instructions for synchronizing `gltfio_ext` with upstream `gltfio` updates.
+The reference is the upstream release **v1.82.0** at
+`7784a775b8ccc6ef5c88570c405384dd13924970`. The preceding release was v1.75.0
+at `0e58877c09afb1aacd09ff640f74d2adcd2a7e80`. Record both tag and resolved
+commit after each validated sync.
 
----
+## Establish the delta
 
-## Table of Contents
+Use a clean worktree on a separate sync branch. Record the fork commit and run
+the [fixture suite](test/README.md) before porting. Compare upstream release
+tags from the repository root. Set `NEXT` to the verified target tag.
 
-- [Overview](#overview)
-- [Synchronization Strategy](#synchronization-strategy)
-- [Pre-Sync Checklist](#pre-sync-checklist)
-- [Step-by-Step Process](#step-by-step-process)
-- [Conflict Resolution](#conflict-resolution)
-- [Post-Sync Validation](#post-sync-validation)
-- [Rollback Procedure](#rollback-procedure)
-
----
-
-## Overview
-
-`gltfio_ext` is a **fork** of Filament's `gltfio` library with the following relationship:
-
-```
-libs/gltfio (upstream)
-    ↓
-libs/gltfio_ext (fork with enhancements)
+```sh
+git rev-parse "v1.82.0^{commit}" "${NEXT}^{commit}"
+git diff --stat v1.82.0 "$NEXT" -- libs/gltfio filament/backend libs/filabridge
+git diff --find-renames v1.82.0 "$NEXT" -- libs/gltfio
 ```
 
-**Fork characteristics**:
-- Same namespace structure: `filament::gltfio` → `filament::gltfio_ext`
-- Full backward compatibility: All gltfio APIs remain functional
-- Enhanced features: External animation loading, cache system, multi-instance support
-- Manual synchronization: Updates from gltfio must be manually applied
-
-**Goals**:
-1. ✅ Keep core rendering and animation logic synchronized with gltfio
-2. ✅ Maintain backward compatibility with gltfio APIs
-3. ✅ Preserve gltfio_ext enhancements (cache, external animations)
-4. ✅ Pass all existing tests after synchronization
-
----
-
-## Synchronization Strategy
-
-### What to Sync
-
-Apply these changes from `gltfio` to `gltfio_ext`:
-
-| Component | Sync Strategy | Files |
-|-----------|--------------|-------|
-| **Core Animation** | Full sync | `Animator.cpp`, animation playback logic |
-| **glTF Parsing** | Full sync | `AssetLoader.cpp`, FFilamentAsset.cpp |
-| **Rendering** | Full sync | Material/texture handling |
-| **Bug Fixes** | Full sync | All bug fixes from gltfio |
-| **Performance** | Full sync | Optimization improvements |
-
-### What NOT to Change
-
-**Preserve these gltfio_ext additions** (do NOT overwrite with gltfio):
-
-| Component | Location | Description |
-|-----------|----------|-------------|
-| **AnimationAsset** | `include/AnimationAsset.h`, `src/AnimationAsset.cpp` | External animation container |
-| **AnimationBinding** | `include/AnimationBinding.h`, `src/AnimationBinding.cpp` | Bone name matching |
-| **Animation Cache** | `src/AnimationCache.h`, `src/AnimationCache.cpp` | LRU cache system |
-| **Cache APIs** | `Animator.h` lines 193-313, `Animator.cpp` cache methods | `loadAnimationsFromSource()`, etc. |
-| **Multi-Instance** | Instance animator creation logic | Independent animator per instance |
-| **Test Suite** | `test/*.cpp` | All gltfio_ext tests |
-| **Documentation** | `README.md`, `SYNC_GUIDE.md` | gltfio_ext documentation |
-
-### Key Principles
-
-1. **Namespace Replacement**: All `filament::gltfio` → `filament::gltfio_ext`
-2. **API Preservation**: Never remove gltfio APIs (backward compatibility requirement)
-3. **Additive Changes**: gltfio_ext enhancements supplement, not replace, gltfio features
-4. **Test-Driven**: Classify every test as passed, failed, or skipped; a missing dependency is a failure, not a pass
-
-### Current Sync Baseline
-
-- Upstream release `v1.82.0` at `7784a775b8ccc6ef5c88570c405384dd13924970`
-- Previous upstream release `v1.75.0` at `0e58877c09afb1aacd09ff640f74d2adcd2a7e80`
-- Deterministic fixture generators in `test/fixtures/` with SHA-256 checks
-
-See the [test inventory](test/README.md#测试概览). The NOOP backend exercises bone
-matrix updates. Validate rendered output separately on the target GPU.
-
----
-
-## Pre-Sync Checklist
-
-Before starting synchronization:
-
-- [ ] Record the current fork commit and upstream tag for rollback. Keep the working tree clean.
-- [ ] Run `./libs/gltfio_ext/run_tests.sh` from the repository root after a Debug build.
-
-- [ ] **Review gltfio changes**: Inspect upstream commits
-  ```bash
-  cd libs/gltfio
-  git log --oneline --since="2024-01-01" -- .
-  git diff <last-sync-commit> HEAD -- .
-  ```
-
-- [ ] **Identify conflict areas**: Look for changes in:
-  - `Animator.cpp` (most likely conflict zone)
-  - `AssetLoader.cpp` (loadAnimationAsset additions)
-  - `FilamentAsset.h` / `FilamentInstance.h` (multi-instance support)
-
-- [ ] **Allocate time**: Plan 2-4 hours for sync + testing
-
----
-
-## Step-by-Step Process
-
-### Step 1: Create Sync Branch
-
-```bash
-cd /path/to/filament
-git checkout -b sync-gltfio-$(date +%Y%m%d)
-```
-
-### Step 2: Review Upstream Changes
-
-```bash
-cd libs/gltfio
-git log --oneline --graph --decorate --since="2024-01-01" -- .
-```
-
-**Identify change categories**:
-- 🐛 Bug fixes (high priority)
-- ⚡ Performance improvements (high priority)
-- ✨ New features (evaluate case-by-case)
-- 📝 Documentation (optional)
-
-### Step 3: Apply Changes File-by-File
-
-For each modified file in gltfio:
-
-#### 3a. Core Files (Full Sync)
-
-**Example: Animator.cpp bug fix**
-
-```bash
-# View gltfio change
-cd libs/gltfio
-git show <commit-hash> -- src/Animator.cpp
-
-# Apply to gltfio_ext (manual merge)
-cd ../gltfio_ext
-# Edit src/Animator.cpp
-# - Apply the bug fix from gltfio
-# - Keep cache-related code intact
-# - Replace namespace: gltfio → gltfio_ext
-```
-
-**Critical sections in Animator.cpp**:
-
-| Line Range | Content | Sync Strategy |
-|------------|---------|--------------|
-| 1-400 | Core animation structures | Full sync |
-| 401-1500 | Animation playback logic | Full sync, preserve cache calls |
-| 1501-1800 | Cache system implementation | **DO NOT OVERWRITE** |
-| 1801-1900 | Multi-instance support | **DO NOT OVERWRITE** |
-| 1901-1957 | gltfio compatibility APIs | **DO NOT OVERWRITE** |
-
-#### 3b. Preserved Files (No Sync)
-
-**Skip these files entirely** (gltfio_ext exclusive):
-
-```bash
-# DO NOT sync these files
-include/gltfio_ext/AnimationAsset.h
-include/gltfio_ext/AnimationBinding.h
-src/AnimationAsset.cpp
-src/AnimationBinding.cpp
-src/AnimationCache.h
-src/AnimationCache.cpp
-test/*.cpp
-README.md
-SYNC_GUIDE.md
-```
-
-#### 3c. Header Files (Careful Merge)
-
-**Example: Animator.h**
-
-```diff
-// gltfio change (example):
-+ void newFeature();  // New method in gltfio
-
-// Merge into gltfio_ext Animator.h:
-// 1. Add new method before cache API section
-// 2. Keep cache APIs (lines 193-313) unchanged
-// 3. Keep gltfio compatibility APIs (lines 90-154) unchanged
-```
-
-### Step 4: Namespace Replacement
-
-After applying changes, verify namespace consistency:
-
-```bash
-cd libs/gltfio_ext
-
-# Check for accidental gltfio namespace usage
-grep -r "namespace filament::gltfio[^_]" include/ src/
-grep -r "using namespace.*gltfio[^_]" include/ src/
-
-# Should find zero matches (all should be gltfio_ext)
-```
-
-### Step 5: Build Verification
-
-```bash
-cd /path/to/filament
-./build.sh debug
-
-# Check for compilation errors
-# Fix any namespace issues or missing includes
-```
-
----
-
-## Conflict Resolution
-
-### Common Conflicts
-
-#### Conflict 1: Animator.cpp - Animation Playback Logic
-
-**Scenario**: gltfio modifies `applyAnimation(size_t, float)` implementation
-
-**Resolution**:
-```cpp
-// gltfio_ext has TWO applyAnimation methods:
-// 1. void applyAnimation(size_t index, float time) const;  // Legacy API
-// 2. bool applyAnimation(const char* sourceId, const char* animName, float time) const;  // Cache API
-
-// If gltfio updates method #1:
-// - Apply the fix to gltfio_ext's implementation at line ~1910
-// - Ensure it only accesses mImpl->animations[0...mInternalAnimCount-1]
-// - Do NOT modify method #2 (cache API)
-```
-
-#### Conflict 2: AssetLoader - loadAnimationAsset()
-
-**Scenario**: gltfio adds a new loading method
-
-**Resolution**:
-- gltfio_ext already has `loadAnimationAsset()`
-- If gltfio adds similar functionality, compare implementations
-- Prefer gltfio_ext version (already returns AnimationAsset)
-- If gltfio version is superior, adapt to return AnimationAsset
-
-#### Conflict 3: Multi-Instance Animator Creation
-
-**Scenario**: gltfio changes FilamentInstance initialization
-
-**Resolution**:
-```cpp
-// gltfio_ext creates Animator per instance:
-// FilamentInstance.cpp line ~X:
-mAnimator = new Animator(mAsset, this);  // gltfio_ext enhancement
-
-// If gltfio changes initialization:
-// - Apply changes but preserve per-instance Animator creation
-// - Verify multi-instance tests still pass
-```
-
-### Conflict Resolution Checklist
-
-- [ ] Compare gltfio change intent vs gltfio_ext implementation
-- [ ] Preserve gltfio_ext cache-related code
-- [ ] Maintain backward compatibility (don't remove old APIs)
-- [ ] Update both implementations if method is overloaded
-- [ ] Test affected functionality after merge
-
----
-
-## Post-Sync Validation
-
-### Phase 1: Compilation
-
-```bash
-./build.sh debug
-# Expected: Clean build with no errors
-```
-
-### Phase 2: Unit Tests
-
-From the repository root, run `./libs/gltfio_ext/run_tests.sh`.
-Compare all executable counts with the [test inventory](test/README.md#测试概览).
-Investigate every missing, failed or skipped test.
-
-### Phase 3: Compatibility Validation
-
-**Run gltfio compatibility tests explicitly**:
-
-```bash
-cd out/cmake-debug/libs/gltfio_ext
-./test_animator_playback --gtest_filter="*Compatibility*"
-```
-
-**Expected**:
-```
-[ RUN      ] AnimatorTest.GltfioCompatibilityIndexBasedAPI
-[       OK ] AnimatorTest.GltfioCompatibilityIndexBasedAPI
-[ RUN      ] AnimatorTest.GltfioCompatibilityInternalVsExternal
-[       OK ] AnimatorTest.GltfioCompatibilityInternalVsExternal
-```
-
-### Phase 4: Sample Application Testing
-
-```bash
-# Test external animation sample
-cd /path/to/filament
-./out/cmake-debug/samples/animation/external_animation
-
-# Expected: No crashes, smooth animation playback
-```
-
-### Phase 5: Documentation Review
-
-- [ ] Update README.md if new APIs were added
-- [ ] Update SYNC_GUIDE.md with any new conflict patterns discovered
-- [ ] Document gltfio version/commit synced from:
-  ```markdown
-  <!-- Add to README.md -->
-  ## Version History
-  - **2025-01-XX**: Synced with gltfio commit `abc123` - Added feature X
-  ```
-
----
-
-## Rollback Procedure
-
-If synchronization introduces regressions:
-
-Keep failed changes on the sync branch for diagnosis. Rebuild the recorded
-baseline in a separate worktree and run the same fixture suite. When a specific
-change is responsible, revert it on the sync branch and repeat validation.
-
----
-
-## Best Practices
-
-### Sync Frequency
-
-- **Quarterly reviews**: Check gltfio changes every 3 months
-- **Critical fixes**: Sync immediately for security/crash fixes
-- **Major releases**: Sync before major Filament version updates
-
-### Documentation
-
-After each sync, document in commit message:
-
-```bash
-git commit -m "Sync with gltfio: <brief description>
-
-Synced from gltfio commit: <commit-hash>
-Changes applied:
-- Bug fix: Animation timing precision (Animator.cpp)
-- Performance: Optimized bone matrix updates (Animator.cpp)
-
-Preserved gltfio_ext features:
-- Animation cache system
-- Multi-instance animator support
-- External animation loading
-
-Tests <passed>, <skipped>, <failed>, <total> on <backend>
-"
-```
-
-### Testing Protocol
-
-Always run full test suite:
-```bash
-# Before sync
-./libs/gltfio_ext/run_tests.sh > /tmp/before_sync.log
-
-# After sync
-./libs/gltfio_ext/run_tests.sh > /tmp/after_sync.log
-
-# Compare
-diff /tmp/before_sync.log /tmp/after_sync.log
-```
-
----
-
-## Contact & Support
-
-**Questions about synchronization?**
-- Review this guide first
-- Check git history for previous sync examples: `git log --grep="Sync with gltfio"`
-- Consult gltfio source: `libs/gltfio`
-
-**Sync went wrong?**
-- Use rollback procedure above
-- Review conflict resolution section
-- Test incrementally (sync one file at a time)
-
----
-
-## Appendix: File Change Tracking
-
-### Files to Monitor in gltfio
-
-**High priority** (sync immediately):
-- `src/Animator.cpp` - Core animation logic
-- `src/AssetLoader.cpp` - Asset loading
-- `include/gltfio/Animator.h` - Public API
-
-**Medium priority** (sync quarterly):
-- `src/FFilamentAsset.cpp` - Asset management
-- `src/FFilamentInstance.cpp` - Instance handling
-- `src/ResourceLoader.cpp` - Resource loading
-
-**Low priority** (optional):
-- Documentation files
-- Sample applications
-- Build configuration
-
-### gltfio_ext Exclusive Files (Never Sync)
-
-```
-libs/gltfio_ext/
-├── include/gltfio_ext/
-│   ├── AnimationAsset.h          ❌ Never sync
-│   └── AnimationBinding.h        ❌ Never sync
-├── src/
-│   ├── AnimationAsset.cpp        ❌ Never sync
-│   ├── AnimationBinding.cpp      ❌ Never sync
-│   ├── AnimationCache.h          ❌ Never sync
-│   └── AnimationCache.cpp        ❌ Never sync
-├── test/
-│   └── *.cpp                     ❌ Never sync (all tests)
-├── README.md                     ❌ Never sync
-└── SYNC_GUIDE.md                 ❌ Never sync (this file)
-```
-
----
-
-**Last Updated**: 2026-08-20
-**gltfio Version Tracking**: Check `libs/gltfio` git history for reference
+Check new source files, build flags, generated materials, platform limits and
+public headers alongside implementation changes. Review the corresponding
+extension functions individually. A directory copy or an automatic namespace
+rewrite can remove behavior that has no upstream counterpart.
+
+## Merge by responsibility
+
+| Area | Preserve and test |
+| --- | --- |
+| Parsing and uploads | In `src/AssetLoader.cpp`, `src/ResourceLoader.cpp` and `src/extended/`, check used skin palettes against the configured limit. An unused oversized declaration and an oversized rendered palette have different outcomes. Check failed imports and release of temporary data. |
+| Instance lifetime | Review `src/FilamentAsset.cpp`, `src/FilamentInstance.cpp` and the corresponding private headers together. Keep independent instance animation, initial transforms, morph weights and materials. Exercise instance creation before and after releasing source data. |
+| Sampling | In `src/Animator.cpp`, compare embedded and external paths for single keys, STEP boundaries, nonuniform CUBICSPLINE intervals, rotations and partial clips. Check bone updates and bind pose restoration. |
+| External sources | Keep `AnimationAsset` and `AnimationBinding` under `include/gltfio_ext/` and `src/`. Verify complete extraction before publishing a source. Inspect target ambiguity, duplicate channels, channel diagnostics and rejection of clips with no usable channels. |
+| Animation cache | `CachedAnimation`, lookup indices, replacement and eviction live in `src/Animator.cpp`. Exercise source-qualified lookup, name collisions, capacity, LRU ordering and rollback. Material archive and Draco caches serve other purposes. |
+| Interfaces | Compare `include/gltfio/` with `include/gltfio_ext/`. Verify callers, overloads and affected language bindings. Check the two namespaces can coexist. |
+
+## Validate and recover
+
+1. Build Debug and Release in separate output directories. Follow the
+   [desktop test inventory](test/README.md) to build all test targets, then
+   run `./libs/gltfio_ext/run_tests.sh` from the repository root. Investigate
+   missing executables, skipped tests and changed counts.
+2. From `out/cmake-debug/libs/gltfio_ext`, use
+   `./test_animator_playback --gtest_filter='*Compatibility*'` to isolate
+   indexed playback, internal versus external sampling and cross-fade.
+   Run `./test_instance_lifecycle` for isolation, channel and palette cases.
+3. Check real GPU output separately from NOOP tests. Pair the WebGL2 host tools
+   and material archive with the same UBO configuration as the runtime.
+   Test the configured joint boundary, one over it and an unused declaration.
+   Rebuild affected mobile libraries and test their consumers.
+4. Record toolchains, input hashes and results. If a regression appears, retain
+   the failing branch, reproduce on the recorded baseline in a separate
+   worktree, then revert the responsible change on the sync branch and rerun.
