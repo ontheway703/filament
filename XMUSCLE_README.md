@@ -39,6 +39,15 @@ The current upstream baseline is Filament `v1.82.0` (`7784a775b8`). The validate
 `xmuscle-filament-v1.82.0-xmuscle-v1.3.0` resolves to `3de5904a39`. The Engine submodule
 pins that commit. The fork merge commit `79a17da1eb` has the same tree and a distinct identity.
 
+Check both references from the fork root. Compare the second result with the gitlink
+recorded by the consuming revision (`git ls-tree HEAD third_party/filament` in the Engine checkout).
+Resolve annotated tags to commits before comparing them.
+
+```sh
+git rev-parse 'v1.82.0^{commit}'
+git rev-parse 'xmuscle-filament-v1.82.0-xmuscle-v1.3.0^{commit}'
+```
+
 The previous baseline, `v1.75.0`, already provided iOS device, arm64 simulator and x86_64
 simulator build paths. The fork carries no additional Apple Silicon simulator patch.
 Validation still covers the arm64 simulator used by the Engine package.
