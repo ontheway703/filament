@@ -375,7 +375,7 @@ private:
      void traverseEntities(const cgltf_node* node, SceneMask scenes, Entity parent,
             FFilamentAsset* fAsset, FFilamentInstance* instance);
     void createRenderable(const cgltf_node* node, Entity entity, const char* name,
-            FFilamentAsset* fAsset);
+            FFilamentAsset* fAsset, FFilamentInstance* instance);
     void createLight(const cgltf_light* light, Entity entity, FFilamentAsset* fAsset) const;
     void createCamera(const cgltf_camera* camera, Entity entity, FFilamentAsset* fAsset) const;
     void createMaterialVariants(const cgltf_mesh* mesh, Entity entity, FFilamentAsset* fAsset,
@@ -746,7 +746,7 @@ void FAssetLoader::traverseEntities(const cgltf_node* node, SceneMask const scen
 
         // If the node has a mesh, then create a renderable component.
         if (currentNode->mesh) {
-            createRenderable(currentNode, entity, name, fAsset);
+            createRenderable(currentNode, entity, name, fAsset, instance);
             if (srcAsset->variants_count > 0) {
                 createMaterialVariants(currentNode->mesh, entity, fAsset, instance);
             }
@@ -846,7 +846,7 @@ void FAssetLoader::createPrimitives(const cgltf_node* node, const char* name,
 }
 
 void FAssetLoader::createRenderable(const cgltf_node* node, Entity const entity, const char* name,
-        FFilamentAsset* fAsset) {
+        FFilamentAsset* fAsset, FFilamentInstance* instance) {
     const cgltf_data* srcAsset = fAsset->mSourceAsset->hierarchy;
     const cgltf_mesh* mesh = node->mesh;
     const cgltf_size primitiveCount = mesh->primitives_count;
@@ -917,7 +917,20 @@ void FAssetLoader::createRenderable(const cgltf_node* node, Entity const entity,
         }
     }
 
-    if (numMorphTargets && morphingVertexCount > 0) {
+    // Vertices and tangent frames are immutable mesh data. Only the renderable's
+    // weights belong to the instance. Upload once even when nodes share a mesh.
+    MorphTargetBuffer* sharedTargets = nullptr;
+    if (numMorphTargets) {
+        for (auto const& prim : prims) {
+            if (prim.morphTargetBuffer) {
+                sharedTargets = prim.morphTargetBuffer;
+                break;
+            }
+        }
+    }
+    if (sharedTargets) {
+        builder.morphing(sharedTargets);
+    } else if (numMorphTargets && morphingVertexCount > 0) {
         MorphTargetBuffer* morphTargetBuffer = MorphTargetBuffer::Builder()
                 .count(numMorphTargets)
                 .vertexCount(morphingVertexCount)
@@ -934,19 +947,7 @@ void FAssetLoader::createRenderable(const cgltf_node* node, Entity const entity,
                 continue;
             }
 
-            // The Primitive structs in mMeshCache are shared across all instances of the same
-            // mesh. Only the first call should populate morphTargetBuffer in the shared Primitive
-            // and write into the existing BufferSlots (which were allocated by createPrimitive).
-            // Subsequent instances must append NEW BufferSlots so that ResourceLoader uploads
-            // morph data to every instance's MorphTargetBuffer independently.
-            //
-            // NOTE: This fix covers morph position data only. Morph tangent recomputation in
-            // ResourceLoader::computeTangents() reads MorphTargetBuffer from the shared Primitive,
-            // so additional instances with lit morph targets may have incorrect tangent frames.
-            const bool isFirstMorphSetup = (outputPrim->morphTargetBuffer == nullptr);
-            if (isFirstMorphSetup) {
-                outputPrim->morphTargetBuffer = morphTargetBuffer;
-            }
+            outputPrim->morphTargetBuffer = morphTargetBuffer;
 
             // createPrimitives() caps the per-primitive morph-target count at MAX_MORPH_TARGETS and
             // sizes slotIndices accordingly; iterate only over the slots that exist so a mesh with
@@ -967,56 +968,31 @@ void FAssetLoader::createRenderable(const cgltf_node* node, Entity const entity,
                             auto& slots = std::get<FFilamentAsset::ResourceInfo>(
                                     fAsset->mResourceInfo).mBufferSlots;
 
-                            if (isFirstMorphSetup) {
-                                // First instance: write into the pre-allocated slot.
-                                BufferSlot& slot = slots[outputPrim->slotIndices[tindex]];
+                            BufferSlot& slot = slots[outputPrim->slotIndices[tindex]];
 
-                                assert_invariant(!slot.vertexBuffer);
-                                assert_invariant(!slot.indexBuffer);
+                            assert_invariant(!slot.vertexBuffer);
+                            assert_invariant(!slot.indexBuffer);
 
-                                slot.morphTargetBuffer = morphTargetBuffer;
-                                slot.morphTargetOffset = outputPrim->morphTargetOffset;
-                                slot.morphTargetCount = outputPrim->vertices->getVertexCount();
-                                slot.bufferIndex = tindex;
-                            } else {
-                                // Additional instances: append a new slot so that
-                                // ResourceLoader uploads morph data to this instance's
-                                // MorphTargetBuffer without overwriting the original.
-                                BufferSlot newSlot = {};
-                                newSlot.accessor = accessor;
-                                newSlot.morphTargetBuffer = morphTargetBuffer;
-                                newSlot.morphTargetOffset = outputPrim->morphTargetOffset;
-                                newSlot.morphTargetCount = outputPrim->vertices->getVertexCount();
-                                newSlot.bufferIndex = tindex;
-                                slots.push_back(newSlot);
-                            }
-                        }
-                        // NOTE: The ResourceInfoExtended path is not handled here for
-                        // additional instances because it requires CPU-side geometry
-                        // processing (targetData.positions, targetData.tbn) that is only
-                        // performed in AssetLoaderExtended::createPrimitive(). The extended
-                        // path is currently limited to desktop platforms and does not support
-                        // multi-instance morph targets.
-                        else if (std::holds_alternative<FFilamentAsset::ResourceInfoExtended>(
+                            slot.morphTargetBuffer = morphTargetBuffer;
+                            slot.morphTargetOffset = outputPrim->morphTargetOffset;
+                            slot.morphTargetCount = outputPrim->vertices->getVertexCount();
+                            slot.bufferIndex = tindex;
+                        } else if (std::holds_alternative<FFilamentAsset::ResourceInfoExtended>(
                                 fAsset->mResourceInfo))
                         {
                             using BufferSlot = FFilamentAsset::ResourceInfoExtended::BufferSlot;
                             auto& slots = std::get<FFilamentAsset::ResourceInfoExtended>(
                                     fAsset->mResourceInfo).slots;
 
-                            if (isFirstMorphSetup) {
-                                BufferSlot& slot = slots[outputPrim->slotIndices[tindex]];
+                            BufferSlot& slot = slots[outputPrim->slotIndices[tindex]];
 
-                                assert_invariant(slot.slot == tindex);
-                                assert_invariant(!slot.vertices);
-                                assert_invariant(!slot.indices);
+                            assert_invariant(slot.slot == tindex);
+                            assert_invariant(!slot.vertices);
+                            assert_invariant(!slot.indices);
 
-                                slot.target = morphTargetBuffer;
-                                slot.offset = outputPrim->morphTargetOffset;
-                                slot.count = outputPrim->vertices->getVertexCount();
-                            }
-                            // Additional instances: skip. The extended loader requires
-                            // targetData that is not available at createRenderable() time.
+                            slot.target = morphTargetBuffer;
+                            slot.offset = outputPrim->morphTargetOffset;
+                            slot.count = outputPrim->vertices->getVertexCount();
                         }
 
                         break;
@@ -1070,6 +1046,7 @@ void FAssetLoader::createRenderable(const cgltf_node* node, Entity const entity,
             weights[i] = node->weights[i];
         }
         mRenderableManager.setMorphWeights(renderable, weights.data(), size);
+        instance->mInitialWeights.push_back({entity, std::move(weights)});
     }
 }
 

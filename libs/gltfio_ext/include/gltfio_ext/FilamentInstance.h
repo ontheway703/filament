@@ -42,6 +42,9 @@ class FilamentAsset;
  */
 class UTILS_PUBLIC FilamentInstance {
 public:
+    /** Restore glTF node or mesh defaults when reusing an instance. */
+    void resetMorphWeights() noexcept;
+
     /**
      * Gets the owner of this instance.
      */

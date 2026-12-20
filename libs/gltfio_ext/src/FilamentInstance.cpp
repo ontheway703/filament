@@ -451,6 +451,17 @@ size_t FilamentInstance::getEntityCount() const noexcept {
     return downcast(this)->mEntities.size();
 }
 
+void FilamentInstance::resetMorphWeights() noexcept {
+    auto const* instance = downcast(this);
+    auto& rm = instance->mOwner->mEngine->getRenderableManager();
+    for (auto const& item : instance->mInitialWeights) {
+        auto const renderable = rm.getInstance(item.entity);
+        if (renderable) {
+            rm.setMorphWeights(renderable, item.weights.data(), item.weights.size());
+        }
+    }
+}
+
 const Entity* FilamentInstance::getEntities() const noexcept {
     const auto& entities = downcast(this)->mEntities;
     return entities.empty() ? nullptr : entities.data();

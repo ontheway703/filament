@@ -28,6 +28,7 @@
 #include <filament/RenderableManager.h>
 #include <filament/TransformManager.h>
 
+#include <backend/DriverEnums.h>
 #include <backend/PixelBufferDescriptor.h>
 
 #include <utils/EntityManager.h>
@@ -559,6 +560,8 @@ TEST_F(glTFIOTest, RejectsOversizedEightBitIndexAccessor) {
     ASSERT_NE(loader, nullptr);
 
     std::vector<uint8_t> glb = makeMalformedEightBitIndexGlb(100000000u);
+    EXPECT_EQ(loader->createAsset(glb.data(), uint32_t(glb.size())), nullptr);
+    glb = makeMalformedEightBitIndexGlb(uint32_t(backend::MAX_INDEX_COUNT));
     FilamentAsset* asset = loader->createAsset(glb.data(), uint32_t(glb.size()));
     ASSERT_NE(asset, nullptr);
 
@@ -627,7 +630,11 @@ TEST_F(glTFIOTest, SkipsInverseBindMatricesOutsideBufferView) {
     ASSERT_NE(instance, nullptr);
     EXPECT_EQ(instance->getSkinCount(), 1u);
     EXPECT_EQ(instance->getJointCountAt(0), 2u);
-    EXPECT_THROW((void) instance->getInverseBindMatricesAt(0), utils::PreconditionPanic);
+    // Invalid data leaves all joints at identity, including the truncated joint.
+    auto const* matrices = instance->getInverseBindMatricesAt(0);
+    ASSERT_NE(matrices, nullptr);
+    EXPECT_EQ(matrices[0], math::mat4f{});
+    EXPECT_EQ(matrices[1], math::mat4f{});
 
     assetLoader->destroyAsset(asset);
     delete resourceLoader;

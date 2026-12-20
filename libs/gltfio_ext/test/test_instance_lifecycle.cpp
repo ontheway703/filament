@@ -139,6 +139,24 @@ protected:
     std::vector<Scene*> mScenes;
 };
 
+TEST_F(InstanceLifecycleTest, SharedTargetsIndependentAnimators) {
+    auto bytes = readBinaryFile("AnimatedMorphCube.glb");
+    ASSERT_FALSE(bytes.empty());
+    std::array<FilamentInstance*, 2> instances = {};
+    auto* asset = createAsset(bytes, instances.data(), instances.size());
+    ASSERT_NE(asset, nullptr);
+    ASSERT_TRUE(mResourceLoader->loadResources(asset));
+    auto& rm = mEngine->getRenderableManager();
+    auto first = rm.getInstance(findRenderable(*instances[0], rm));
+    auto second = rm.getInstance(findRenderable(*instances[1], rm));
+    ASSERT_TRUE(first && second);
+    ASSERT_NE(rm.getMorphTargetBuffer(first), nullptr);
+    EXPECT_EQ(rm.getMorphTargetBuffer(first), rm.getMorphTargetBuffer(second));
+    EXPECT_NE(instances[0]->getAnimator(), instances[1]->getAnimator());
+    instances[0]->resetMorphWeights();
+    instances[1]->resetMorphWeights();
+}
+
 TEST_F(InstanceLifecycleTest, InstancedAssetHasIndependentMutableState) {
     const std::vector<uint8_t> mesh = readBinaryFile("ecorche_full.glb");
     ASSERT_FALSE(mesh.empty());
